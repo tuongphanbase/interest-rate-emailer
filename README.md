@@ -79,6 +79,12 @@ server-rendered HTML — the numbers are present in the raw HTTP response,
 confirmed directly — with the *same* table format for every bank, so one
 simple `requests.get()` (no browser, no PDF library) now covers all ten.
 
+*Update (Dec 2026):* the script now reads each bank's own site or PDF
+first, and falls back to that bank's 24hmoney.vn page whenever the official
+source fails (the email's "as of" line then says "via 24hmoney.vn"). ACB is
+read from its Vietnamese page, `acb.com.vn/lai-suat-tien-gui`, because the
+English page stopped showing a rate table.
+
 Each bank's page has two tables: "tại Quầy" (at the counter — the
 standard, walk-in rate) and "Trực tuyến" (online, usually noticeably
 higher — that gap is each bank's incentive to get you using the app

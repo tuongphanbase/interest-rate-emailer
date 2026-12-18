@@ -240,13 +240,16 @@ def fetch_te_deposit_rate(country_slug):
     text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
 
     rate_match = re.search(
-        r"Deposit (?:Interest Rate|Facility Rate).{0,40}?"
-        r"(?:remained unchanged at|increased to|decreased to|rose to|fell to|stood at|was)\s+"
-        r"([\d.]+)\s*percent(?:\s+in\s+([A-Za-z]+\.?\s*\d{4}|\d{4}))?",
+        r"Deposit (?:Interest )?(?:Rate|Facility Rate|Rates).{0,120}?"
+        r"(?:remained unchanged at|increased to|decreased to|rose to|fell to|stood at|was|averaged|is|at)\s+"
+        r"([\d.]+)\s*(?:percent|%)(?:\s+in\s+([A-Za-z]+\.?\s*\d{4}|\d{4}))?",
         text, re.I,
     )
     if not rate_match:
-        raise RuntimeError("Rate sentence not found - page markup may have changed")
+        raise RuntimeError(
+            "Rate sentence not found - page markup may have changed. "
+            f"Page text sample: {diagnostic_snippet(soup, r'[Dd]eposit')!r}"
+        )
 
     as_of = rate_match.group(2)
     if not as_of:
@@ -304,7 +307,7 @@ COMMERCIAL_BANK_SOURCES = [
     ("BIDV", "https://bidv.com.vn/vn/ca-nhan/cong-cu-tien-ich/lai-suat"),
     ("VietinBank", "https://www.vietinbank.vn/lai-suat-khcn"),
     ("Sacombank", "https://www.sacombank.com.vn/content/dam/sacombank/files/cong-cu/lai-suat/tien-gui/khcn/SACOMBANK_LAISUATNIEMYETTAIQUAY_KHCN_VIE.pdf"),
-    ("ACB", "https://acb.com.vn/en/interest-rate"),
+    ("ACB", "https://acb.com.vn/lai-suat-tien-gui"),
     ("HDBank", "https://hdbank.com.vn/vi/personal/cong-cu/interest-rate"),
     ("TPBank", "https://tpb.vn/cn-tiet-kiem-tiet-kiem-thuong-linh-lai-dinh-ky"),
     ("MB Bank", "https://www.mbbank.com.vn/Fee"),
@@ -524,7 +527,7 @@ def _parse_rate_table(table):
         if len(cells) < 2 or not re.search(r"\d", cells[0]):
             continue  # skip header row ("Kỳ hạn" / "Lãi suất")
         term, rate = cells[0], cells[1]
-        if not rate.endswith("%"):
+        if re.search(r"\d", rate) and not rate.endswith("%"):
             rate += "%"
         rates[term] = rate
     return rates
@@ -790,25 +793,77 @@ def fetch_sacombank_official_rates():
     return {"as_of": as_of, "terms": terms}
 
 
+ACB_RATES_URL = "https://acb.com.vn/lai-suat-tien-gui"
+ACB_TERM_RE = re.compile(r"^(\d+)T\*?$")
+
+
+def _acb_rate(cell):
+    """ACB writes rates with a decimal comma and no % sign ("4,90*"), and
+    leaves cells empty where a term isn't offered."""
+    cell = (cell or "").replace("*", "").strip()
+    return normalize_rate(cell) if PLAIN_RATE_PATTERN.fullmatch(cell) else "-"
+
+
+def parse_acb_rate_tables(soup):
+    """Reads ACB's Vietnamese rate page (acb.com.vn/lai-suat-tien-gui).
+
+    Main table: one row per term ("1T", "2T" ... "13T"), then a USD column
+    and 8 VND columns. The USD cell spans several rows, so only some rows
+    have it: the first VND column (TK Truyền Thống, interest paid at the
+    end of the term) is therefore counted from the right, 8 cells from the
+    end, rather than at a fixed position from the left.
+
+    Online table ("Tiền gửi Online (LCK)"): term columns across ("1 tháng"
+    ... "12 tháng") and one row per amount band; the first band ("< 200"
+    million VND) is the one used, as the plain retail rate.
+    """
+    counter, online = {}, {}
+    order = []
+    for table in soup.find_all("table"):
+        rows = [[c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])] for tr in table.find_all("tr")]
+        rows = [r for r in rows if r]
+        term_rows = [r for r in rows if ACB_TERM_RE.match(r[0])]
+        if term_rows and not counter:
+            for r in term_rows:
+                months = ACB_TERM_RE.match(r[0]).group(1)
+                vnd_cell = r[-8] if len(r) >= 9 else (r[1] if len(r) > 1 else "")
+                label = f"{months} tháng"
+                counter[label] = _acb_rate(vnd_cell)
+                order.append(label)
+            continue
+        header = next((r for r in rows if sum("tháng" in c.lower() for c in r) >= 2), None)
+        band = next((r for r in rows if r[0].lstrip().startswith("<")), None)
+        if header and band and not online:
+            term_headers = [c for c in header if re.search(r"tuần|tháng", c, re.I)]
+            values = band[-len(term_headers):]
+            for h, v in zip(term_headers, values):
+                online[" ".join(h.lower().split())] = _acb_rate(v)
+    for label in online:
+        if label not in order:
+            order.append(label)
+    return [
+        {"term": t, "counter": counter.get(t, "-"), "online": online.get(t, "-")}
+        for t in order
+        if counter.get(t, "-") != "-" or online.get(t, "-") != "-"
+    ]
+
+
 def fetch_acb_official_rates():
     """ACB's own official rate table, for every term listed.
 
-    ACB's page is a Next.js app: navigation content renders server-side
-    (confirmed directly), but the actual rate table appeared cut off in a
-    direct fetch - consistent with the table being populated by a
-    client-side data call after initial page load, the same pattern
-    Vietcombank's page has. A dedicated PDF for individual-customer rates
-    (as opposed to the business-customer one, which was found and isn't
-    the right one) could not be located either.
-
-    Uses the shared _fetch_generic_official_table helper, which waits on
-    rendered percentage text rather than a specific tag - Next.js sites
-    commonly render tabular data as styled <div> grids instead of a
-    semantic <table>, which is the likely reason a plain "wait for table"
-    strategy timed out here even after the real data had probably already
-    loaded (see that helper's docstring).
+    The English page (acb.com.vn/en/interest-rate) that this used to read
+    stopped rendering any rate table (confirmed Dec 2026: the run timed out
+    waiting for rate text that never appears). The Vietnamese page
+    acb.com.vn/lai-suat-tien-gui does render real <table>s once its
+    JavaScript runs, so this waits for a table there and reads it with
+    parse_acb_rate_tables.
     """
-    return _fetch_generic_official_table("https://acb.com.vn/en/interest-rate")
+    rendered_html = render_js_page(ACB_RATES_URL, wait_selector="table td")
+    soup = BeautifulSoup(rendered_html, "html.parser")
+    terms = parse_acb_rate_tables(soup)
+    if not terms:
+        raise RuntimeError(f"No ACB term rows parsed. Page text sample: {diagnostic_snippet(soup, r'Kỳ hạn')!r}")
+    return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
 def fetch_hdbank_official_rates():
@@ -1097,6 +1152,50 @@ def fetch_vpbank_official_rates():
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
+# 24hmoney.vn page for each bank, used only when the bank's own page or
+# PDF fails (see fetch_with_24hmoney_fallback). Banks change their sites
+# far more often than 24hmoney changes its one consistent table layout:
+# in Dec 2026 five of the ten official sources broke in the same week.
+FALLBACK_24HMONEY_SLUGS = {
+    "Vietcombank": "vietcombank",
+    "Techcombank": "techcombank",
+    "BIDV": "bidv",
+    "VietinBank": "vietinbank",
+    "Sacombank": "sacombank",
+    "ACB": "acb",
+    "HDBank": "hdbank",
+    "TPBank": "tpbank",
+    "MB Bank": "mbbank",
+    "VPBank": "vpbank",
+}
+
+
+def fetch_with_24hmoney_fallback(name, fetcher):
+    """Runs a bank's official fetcher, and if it fails, reads the same
+    bank's rates from 24hmoney.vn instead, so one changed bank site costs
+    a less direct source for that bank rather than a blank row. as_of says
+    which source was used, so the email shows it.
+    """
+    try:
+        return fetcher()
+    except Exception as official_error:
+        slug = FALLBACK_24HMONEY_SLUGS.get(name)
+        if not slug:
+            raise
+        print(f"{name} official source failed ({official_error}), trying 24hmoney.vn.")
+        try:
+            data = fetch_bank_all_rates(slug)
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f"{official_error} (24hmoney.vn fallback also failed: {fallback_error})"
+            ) from official_error
+        terms = [
+            {**t, "counter": normalize_rate(t["counter"]), "online": normalize_rate(t["online"])}
+            for t in data["terms"]
+        ]
+        return {"as_of": f"{data['as_of']} via 24hmoney.vn (bank site failed)", "terms": terms}
+
+
 COMMERCIAL_BANK_FETCHERS = [
     ("Vietcombank", fetch_vietcombank_official_rates),
     ("Techcombank", fetch_techcombank_official_rates),
@@ -1199,12 +1298,26 @@ def fetch_tcb_certificate_of_deposit_rate():
 
     matches = re.findall(r"profit up to\s*(\d+(?:\.\d+)?)\s*%\s*/\s*year", text, re.I)
     if not matches:
+        matches = tcb_cd_reference_table_rates(text)
+    if not matches:
         raise RuntimeError(
             f"Headline rate not found - page markup may have changed. "
             f"Page text sample: {diagnostic_snippet(soup, r'%')!r}"
         )
     rate = max(matches, key=float)
     return {"rate": f"{rate}%", "as_of": now_vn().strftime("%Y-%m-%d")}
+
+
+def tcb_cd_reference_table_rates(text):
+    """Techcombank dropped the "profit up to X%/year" headline (Dec 2026)
+    and now shows a "reference yield table": one row per holding period,
+    with a rate for each customer tier (Private, Priority, Inspire,
+    Others). This returns the rates on the 3-month row, the same holding
+    period the old headline quoted; the caller takes the highest, which is
+    what "up to" meant.
+    """
+    row = re.search(r"\b3 months?\b[^%]{0,20}?((?:\d+(?:\.\d+)?\s*%\s*){1,4})", text, re.I)
+    return re.findall(r"(\d+(?:\.\d+)?)\s*%", row.group(1)) if row else []
 
 
 SPECIAL_PRODUCT_FETCHERS = [
@@ -1512,7 +1625,10 @@ def collect_rates():
 
     commercial_banks = {}
     for name, fetcher in COMMERCIAL_BANK_FETCHERS:
-        commercial_banks[name] = _try_fetch(fetcher, name, "deposit rate")
+        commercial_banks[name] = _try_fetch(
+            lambda name=name, fetcher=fetcher: fetch_with_24hmoney_fallback(name, fetcher),
+            name, "deposit rate",
+        )
 
     special_products = {}
     for name, fetcher in SPECIAL_PRODUCT_FETCHERS:
