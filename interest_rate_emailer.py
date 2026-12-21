@@ -50,18 +50,17 @@ import sys
 import json
 import html
 import time
-import smtplib
 import traceback
 import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 
 import requests
 from bs4 import BeautifulSoup
+
+import botkit
 
 # --- Config -----------------------------------------------------------------
 
@@ -81,8 +80,6 @@ INTEREST_RATE_RECIPIENT = os.environ.get("INTEREST_RATE_RECIPIENT")
 
 SEND_ONLY_ON_CHANGE = os.environ.get("SEND_ONLY_ON_CHANGE", "false").lower() == "true"
 
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 587
 
 EMAIL_BODY_FILE = "email_body.txt"
 EMAIL_HTML_FILE = "email_body.html"
@@ -2198,20 +2195,12 @@ def format_email_html(results, previous_rates):
 
 
 def send_email(text_body, html_body):
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Interest Rate Summary - {now_vn().strftime('%Y-%m-%d %H:%M')}"
-    msg["From"] = GMAIL_ADDRESS
-    msg["To"] = INTEREST_RATE_RECIPIENT
-    # Attach plain text first, HTML second - email clients render the last
-    # part that they support, so HTML wins in modern clients while plain
-    # text still works as a fallback everywhere else.
-    msg.attach(MIMEText(text_body, "plain"))
-    msg.attach(MIMEText(html_body, "html"))
-
-    with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
-        server.starttls()
-        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-        server.sendmail(GMAIL_ADDRESS, [INTEREST_RATE_RECIPIENT], msg.as_string())
+    subject = f"Interest Rate Summary - {now_vn().strftime('%Y-%m-%d %H:%M')}"
+    # Plain text first, HTML second (botkit does this) - email clients render
+    # the last part that they support, so HTML wins in modern clients while
+    # plain text still works as a fallback everywhere else.
+    msg = botkit.build_email(subject, GMAIL_ADDRESS, INTEREST_RATE_RECIPIENT, text_body, html_body)
+    botkit.send_email(msg, GMAIL_ADDRESS, GMAIL_APP_PASSWORD, [INTEREST_RATE_RECIPIENT])
 
 
 # --- Commands -----------------------------------------------------------------
