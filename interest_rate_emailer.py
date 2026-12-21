@@ -16,7 +16,7 @@ bank rate is 4.5%?" confusion.
 Economies covered (each rendered as its own row, each rate degrades
 independently if it fails to fetch on a given run):
 
-1. United States - Fed Funds target rate via FRED API (free, needs a key); deposit rate via TradingEconomics
+1. United States - Fed Funds target rate via FRED API (free, needs a key); deposit rate = FRED national 12-month CD rate (same key), TradingEconomics as fallback
 2. Euro Area - ECB main refinancing rate via ECB Statistical Data Warehouse API (no key); deposit rate via TradingEconomics
 3. United Kingdom - BOE Bank Rate via BOE's public statistics page (no key); deposit rate via TradingEconomics
 4. Japan - BOJ policy rate via TradingEconomics (BOJ's own site publishes decisions as PDFs with no parsable number)
@@ -141,18 +141,65 @@ def fix_encoding(resp):
 # --- Fetch --------------------------------------------------------------------
 
 
+FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
+
+# FRED's national 12-month CD rate (FDIC national rates, updated monthly):
+# what US banks pay savers, the US counterpart of the deposit rates the
+# other five economies get from TradingEconomics. TradingEconomics has no
+# matching United States deposit page, so that lookup failed every run and
+# the whole US row was missing from the email and the state file.
+US_DEPOSIT_FRED_SERIES = os.environ.get("US_DEPOSIT_FRED_SERIES") or "NDR12MCD"
+
+
+def fetch_fred_latest(series_id):
+    """Latest real observation of a FRED series. FRED marks a missing day
+    with the value ".", so the newest row alone can be empty: read the
+    last few rows and take the newest one that is a number. The key goes
+    in params so it never appears in an error message's URL."""
+    if not FRED_API_KEY:
+        raise RuntimeError("FRED_API_KEY not set - add it as a repository secret")
+    resp = requests.get(
+        FRED_OBSERVATIONS_URL,
+        params={
+            "series_id": series_id,
+            "api_key": FRED_API_KEY,
+            "file_type": "json",
+            "sort_order": "desc",
+            "limit": 10,
+        },
+        headers=HEADERS,
+        timeout=15,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"FRED returned HTTP {resp.status_code} for series {series_id}")
+    for obs in resp.json().get("observations", []):
+        value = (obs.get("value") or "").strip()
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+            return {"rate": f"{value}%", "as_of": obs.get("date", "")}
+    raise RuntimeError(f"FRED series {series_id} has no recent numeric observation")
+
+
 def fetch_fed_rate():
     """US Fed Funds target rate (upper bound) via FRED series DFEDTARU."""
-    if not FRED_API_KEY:
-        raise RuntimeError("FRED_API_KEY not set")
-    url = (
-        "https://api.stlouisfed.org/fred/series/observations"
-        f"?series_id=DFEDTARU&api_key={FRED_API_KEY}&file_type=json&sort_order=desc&limit=1"
-    )
-    resp = requests.get(url, headers=HEADERS, timeout=15)
-    resp.raise_for_status()
-    obs = resp.json()["observations"][0]
-    return {"rate": f"{obs['value']}%", "as_of": obs["date"]}
+    return fetch_fred_latest("DFEDTARU")
+
+
+def fetch_us_deposit_rate():
+    """US deposit rate: FRED's national 12-month CD rate when the FRED key
+    is set, otherwise (or if that fails) TradingEconomics as before."""
+    errors = []
+    if FRED_API_KEY:
+        try:
+            return fetch_fred_latest(US_DEPOSIT_FRED_SERIES)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"FRED {US_DEPOSIT_FRED_SERIES}: {e}")
+    else:
+        errors.append("FRED_API_KEY not set")
+    try:
+        return fetch_te_deposit_rate("united-states")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"TradingEconomics: {e}")
+    raise RuntimeError("; ".join(errors))
 
 
 def fetch_ecb_rate():
@@ -1599,6 +1646,18 @@ def _try_fetch(fetcher, name, label):
         return {"ok": False, "error": str(e)}
 
 
+def _has_rate(value):
+    return bool(re.search(r"\d", value or ""))
+
+
+def drop_empty_terms(terms):
+    """Drops term rows with no rate in either channel. 24hmoney.vn's
+    per-bank table lists a "9 Tháng" row with "-" in both columns for
+    HDBank, TPBank, MB Bank and VPBank, which showed up in the email as
+    an empty row for every one of them."""
+    return [t for t in terms if _has_rate(t.get("counter")) or _has_rate(t.get("online"))]
+
+
 TE_ROUTED_POLICY_BANKS = {"Bank of Japan", "People's Bank of China", "State Bank of Vietnam"}
 
 
@@ -1612,7 +1671,9 @@ def collect_rates():
         else:
             policy = _try_fetch(fetcher, name, "policy rate")
         slug = DEPOSIT_SLUGS.get(name)
-        if slug:
+        if name == "US Federal Reserve":
+            deposit = _try_fetch(fetch_us_deposit_rate, name, "deposit rate")
+        elif slug:
             deposit = cached_te_fetch(
                 te_cache, f"{name}:deposit",
                 lambda slug=slug: fetch_te_deposit_rate(slug), name, "deposit rate",
@@ -1625,10 +1686,13 @@ def collect_rates():
 
     commercial_banks = {}
     for name, fetcher in COMMERCIAL_BANK_FETCHERS:
-        commercial_banks[name] = _try_fetch(
+        result = _try_fetch(
             lambda name=name, fetcher=fetcher: fetch_with_24hmoney_fallback(name, fetcher),
             name, "deposit rate",
         )
+        if result.get("ok"):
+            result["terms"] = drop_empty_terms(result.get("terms", []))
+        commercial_banks[name] = result
 
     special_products = {}
     for name, fetcher in SPECIAL_PRODUCT_FETCHERS:

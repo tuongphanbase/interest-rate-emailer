@@ -18,7 +18,7 @@ email shows both side by side so that's clear at a glance.
 
 | Central bank | Policy rate | Deposit rate | Source |
 |---|---|---|---|
-| US Federal Reserve | Fed Funds target rate | Avg. commercial deposit rate | FRED API (policy, needs a free key) + TradingEconomics (deposit) |
+| US Federal Reserve | Fed Funds target rate | National 12-month CD rate | FRED API (both, needs a free key; deposit falls back to TradingEconomics) |
 | European Central Bank | Main refinancing rate | Avg. commercial deposit rate | ECB Statistical Data Warehouse API (policy) + TradingEconomics (deposit) |
 | Bank of England | Bank Rate | Avg. commercial deposit rate | BOE public statistics page (policy) + TradingEconomics (deposit) |
 | Bank of Japan | Policy rate | Avg. commercial deposit rate | TradingEconomics (both, scraped) |

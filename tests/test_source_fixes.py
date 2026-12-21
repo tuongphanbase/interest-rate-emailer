@@ -101,3 +101,85 @@ class TradingEconomicsDeposit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+
+    def json(self):
+        return self._payload
+
+
+class FredAndEmptyTerms(unittest.TestCase):
+    def test_fred_skips_missing_dot_values(self):
+        payload = {"observations": [
+            {"date": "2026-12-20", "value": "."},
+            {"date": "2026-12-19", "value": "3.75"},
+        ]}
+        with mock.patch.object(emailer, "FRED_API_KEY", "k"), \
+                mock.patch.object(emailer.requests, "get", return_value=FakeResponse(payload)) as get:
+            self.assertEqual(emailer.fetch_fed_rate(), {"rate": "3.75%", "as_of": "2026-12-19"})
+        # The key travels in params, not in the URL an error message would show.
+        self.assertNotIn("api_key", get.call_args.args[0])
+        self.assertEqual(get.call_args.kwargs["params"]["series_id"], "DFEDTARU")
+
+    def test_fred_http_error_does_not_leak_key(self):
+        with mock.patch.object(emailer, "FRED_API_KEY", "secretkey123"), \
+                mock.patch.object(emailer.requests, "get", return_value=FakeResponse({}, status=400)):
+            with self.assertRaises(RuntimeError) as ctx:
+                emailer.fetch_fred_latest("NDR12MCD")
+        self.assertNotIn("secretkey123", str(ctx.exception))
+
+    def test_us_deposit_uses_fred_cd_rate(self):
+        payload = {"observations": [{"date": "2026-11-17", "value": "1.89"}]}
+        with mock.patch.object(emailer, "FRED_API_KEY", "k"), \
+                mock.patch.object(emailer.requests, "get", return_value=FakeResponse(payload)) as get, \
+                mock.patch.object(emailer, "fetch_te_deposit_rate") as te:
+            self.assertEqual(emailer.fetch_us_deposit_rate(), {"rate": "1.89%", "as_of": "2026-11-17"})
+        self.assertEqual(get.call_args.kwargs["params"]["series_id"], emailer.US_DEPOSIT_FRED_SERIES)
+        te.assert_not_called()
+
+    def test_us_deposit_falls_back_to_tradingeconomics(self):
+        with mock.patch.object(emailer, "FRED_API_KEY", ""), \
+                mock.patch.object(emailer, "fetch_te_deposit_rate",
+                                  return_value={"rate": "0.50%", "as_of": "2025"}) as te:
+            self.assertEqual(emailer.fetch_us_deposit_rate()["rate"], "0.50%")
+        te.assert_called_once_with("united-states")
+
+    def test_us_deposit_error_names_both_sources(self):
+        with mock.patch.object(emailer, "FRED_API_KEY", ""), \
+                mock.patch.object(emailer, "fetch_te_deposit_rate", side_effect=RuntimeError("no page")):
+            with self.assertRaises(RuntimeError) as ctx:
+                emailer.fetch_us_deposit_rate()
+        self.assertIn("FRED_API_KEY not set", str(ctx.exception))
+        self.assertIn("no page", str(ctx.exception))
+
+    def test_drop_empty_terms(self):
+        terms = [
+            {"term": "6 Tháng", "counter": "4.90%", "online": "5.00%"},
+            {"term": "9 Tháng", "counter": "-", "online": "-"},
+            {"term": "1 tháng", "counter": "-", "online": "4.50%"},
+        ]
+        self.assertEqual([t["term"] for t in emailer.drop_empty_terms(terms)], ["6 Tháng", "1 tháng"])
+
+
+class CollectRatesWiring(unittest.TestCase):
+    def test_us_row_and_empty_terms(self):
+        ok = lambda: {"rate": "1%", "as_of": "x"}  # noqa: E731
+        bank = lambda: {"as_of": "x", "terms": [  # noqa: E731
+            {"term": "1 Tháng", "counter": "4.00%", "online": "4.50%"},
+            {"term": "9 Tháng", "counter": "-", "online": "-"},
+        ]}
+        with mock.patch.object(emailer, "FETCHERS", [(n, ok) for n, _ in emailer.FETCHERS]), \
+                mock.patch.object(emailer, "COMMERCIAL_BANK_FETCHERS", [("HDBank", bank)]), \
+                mock.patch.object(emailer, "SPECIAL_PRODUCT_FETCHERS", []), \
+                mock.patch.object(emailer, "fetch_us_deposit_rate", return_value={"rate": "1.89%", "as_of": "y"}), \
+                mock.patch.object(emailer, "fetch_te_deposit_rate", return_value={"rate": "2%", "as_of": "z"}), \
+                mock.patch.object(emailer, "_load_te_cache", return_value={}), \
+                mock.patch.object(emailer, "_save_te_cache"):
+            results = emailer.collect_rates()
+        self.assertEqual(results["central_banks"]["US Federal Reserve"]["deposit"]["rate"], "1.89%")
+        self.assertEqual(results["central_banks"]["Bank of Japan"]["deposit"]["rate"], "2%")
+        self.assertEqual([t["term"] for t in results["commercial_banks"]["HDBank"]["terms"]], ["1 Tháng"])
