@@ -2217,8 +2217,45 @@ def send_email(text_body, html_body):
 # --- Commands -----------------------------------------------------------------
 
 
+def report_status(level, message):
+    """
+    Leave a note for the emailer dashboard: a GitHub Actions annotation
+    titled "bot-status". Use "error" when no rate came back and no email
+    was sent, "warning" when some sources failed.
+    """
+    text = " ".join(str(message).split()).replace("%", "%25")
+    print(f"::{level} title=bot-status::{text}", flush=True)
+
+
+def rate_status(results):
+    """(rates fetched, names of sources that failed). Central-bank deposit
+    rates are left out of the failures: several have no source at all."""
+    ok = 0
+    failed = []
+    for name, r in results.get("central_banks", {}).items():
+        ok += bool(r.get("policy", {}).get("ok")) + bool(r.get("deposit", {}).get("ok"))
+        if not r.get("policy", {}).get("ok"):
+            failed.append(name)
+    for group in ("commercial_banks", "special_products"):
+        for name, r in results.get(group, {}).items():
+            if r.get("ok"):
+                ok += 1
+            else:
+                failed.append(name)
+    return ok, failed
+
+
 def cmd_generate():
     results = collect_rates()
+    ok_count, failed = rate_status(results)
+    if ok_count == 0:
+        print("No rate fetched from any source - not sending an empty email.")
+        report_status("error", "Không lấy được lãi suất nào, không gửi email.")
+        open(EMAIL_BODY_FILE, "w").close()
+        open(EMAIL_HTML_FILE, "w").close()
+        return
+    if failed:
+        report_status("warning", f"{len(failed)} nguồn lãi suất lỗi: {', '.join(failed)}.")
     previous_rates = load_previous_rates()
 
     if SEND_ONLY_ON_CHANGE and not has_changed(results, previous_rates):
