@@ -16,7 +16,7 @@ bank rate is 4.5%?" confusion.
 Economies covered (each rendered as its own row, each rate degrades
 independently if it fails to fetch on a given run):
 
-1. United States - Fed Funds target rate via FRED API (free, needs a key); deposit rate = FRED national 12-month CD rate (same key), TradingEconomics as fallback
+1. United States - Fed Funds target rate via FRED (public CSV download, no key; the FRED API is used instead when FRED_API_KEY is set), New York Fed target range as fallback; deposit rate = FRED national 12-month CD rate (same route), TradingEconomics as fallback
 2. Euro Area - ECB main refinancing rate via ECB Statistical Data Warehouse API (no key); deposit rate via TradingEconomics
 3. United Kingdom - BOE Bank Rate via BOE's public statistics page (no key); deposit rate via TradingEconomics
 4. Japan - BOJ policy rate via TradingEconomics (BOJ's own site publishes decisions as PDFs with no parsable number)
@@ -36,9 +36,10 @@ Required environment variables (set as GitHub Actions secrets, or export locally
   GMAIL_ADDRESS          - sender gmail address
   GMAIL_APP_PASSWORD     - Gmail App Password (not your normal password)
   INTEREST_RATE_RECIPIENT - recipient email address
-  FRED_API_KEY           - free key from https://fred.stlouisfed.org/docs/api/api_key.html
 
 Optional environment variables:
+  FRED_API_KEY           - free key from https://fred.stlouisfed.org/docs/api/api_key.html;
+                            without it FRED's public CSV download is used
   SEND_ONLY_ON_CHANGE    - "true" to only email when a rate actually changed
                             since the last run (compares against last_rates.json)
 """
@@ -53,7 +54,7 @@ import smtplib
 import traceback
 import unicodedata
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 from email.mime.text import MIMEText
@@ -142,6 +143,14 @@ def fix_encoding(resp):
 
 
 FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
+# FRED's public "Download CSV" link on every series page. It needs no API
+# key, so the bot gets the same numbers when the FRED_API_KEY secret is not
+# set (or when the keyed API fails).
+FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+# New York Fed's public reference-rate API (no key): the latest effective
+# fed funds rate record carries the FOMC target range, used as a last
+# resort for the Fed rate if FRED cannot be reached at all.
+NYFED_EFFR_URL = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json"
 
 # FRED's national 12-month CD rate (FDIC national rates, updated monthly):
 # what US banks pay savers, the US counterpart of the deposit rates the
@@ -150,14 +159,24 @@ FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
 # the whole US row was missing from the email and the state file.
 US_DEPOSIT_FRED_SERIES = os.environ.get("US_DEPOSIT_FRED_SERIES") or "NDR12MCD"
 
+_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
-def fetch_fred_latest(series_id):
-    """Latest real observation of a FRED series. FRED marks a missing day
-    with the value ".", so the newest row alone can be empty: read the
-    last few rows and take the newest one that is a number. The key goes
-    in params so it never appears in an error message's URL."""
+
+def _format_rate(value):
+    """'3.75' -> '3.75%', 4.0 -> '4.00%': keep FRED's own text when it is
+    a string, two decimals for numbers from JSON."""
+    if isinstance(value, (int, float)):
+        return f"{value:.2f}%"
+    return f"{value}%"
+
+
+def fetch_fred_api_latest(series_id):
+    """Latest real observation of a FRED series via the keyed API. FRED
+    marks a missing day with the value ".", so the newest row alone can be
+    empty: read the last few rows and take the newest one that is a number.
+    The key goes in params so it never appears in an error message's URL."""
     if not FRED_API_KEY:
-        raise RuntimeError("FRED_API_KEY not set - add it as a repository secret")
+        raise RuntimeError("FRED_API_KEY not set")
     resp = requests.get(
         FRED_OBSERVATIONS_URL,
         params={
@@ -174,27 +193,97 @@ def fetch_fred_latest(series_id):
         raise RuntimeError(f"FRED returned HTTP {resp.status_code} for series {series_id}")
     for obs in resp.json().get("observations", []):
         value = (obs.get("value") or "").strip()
-        if re.fullmatch(r"-?\d+(?:\.\d+)?", value):
-            return {"rate": f"{value}%", "as_of": obs.get("date", "")}
+        if _NUMBER_RE.fullmatch(value):
+            return {"rate": _format_rate(value), "as_of": obs.get("date", "")}
     raise RuntimeError(f"FRED series {series_id} has no recent numeric observation")
 
 
-def fetch_fed_rate():
-    """US Fed Funds target rate (upper bound) via FRED series DFEDTARU."""
-    return fetch_fred_latest("DFEDTARU")
+def parse_fred_csv(text, series_id):
+    """Newest numeric row of a fredgraph.csv download. The header is
+    'observation_date,<ID>' (older files say 'DATE,<ID>'), rows are oldest
+    first, and a missing day is '.' or empty."""
+    latest = None
+    for line in text.splitlines()[1:]:
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        date, value = parts[0], parts[1]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) and _NUMBER_RE.fullmatch(value):
+            if latest is None or date > latest["as_of"]:
+                latest = {"rate": _format_rate(value), "as_of": date}
+    if latest is None:
+        raise RuntimeError(f"FRED CSV for {series_id} has no numeric observation")
+    return latest
 
 
-def fetch_us_deposit_rate():
-    """US deposit rate: FRED's national 12-month CD rate when the FRED key
-    is set, otherwise (or if that fails) TradingEconomics as before."""
+def fetch_fred_csv_latest(series_id):
+    """Latest observation of a FRED series from the public CSV download,
+    which needs no API key. Only the last ~400 days are asked for, to keep
+    the download small (daily series go back decades)."""
+    start = (datetime.now(timezone.utc) - timedelta(days=400)).strftime("%Y-%m-%d")
+    resp = requests.get(
+        FRED_CSV_URL,
+        params={"id": series_id, "cosd": start},
+        headers={**HEADERS, "Accept": "text/csv,text/plain,*/*"},
+        timeout=20,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"FRED CSV returned HTTP {resp.status_code} for series {series_id}")
+    return parse_fred_csv(resp.text, series_id)
+
+
+def fetch_fred_latest(series_id):
+    """Latest observation of a FRED series: the keyed API when FRED_API_KEY
+    is set, otherwise (or if the API fails) the public CSV download."""
     errors = []
     if FRED_API_KEY:
         try:
-            return fetch_fred_latest(US_DEPOSIT_FRED_SERIES)
+            return fetch_fred_api_latest(series_id)
         except Exception as e:  # noqa: BLE001
-            errors.append(f"FRED {US_DEPOSIT_FRED_SERIES}: {e}")
-    else:
-        errors.append("FRED_API_KEY not set")
+            errors.append(f"FRED API: {e}")
+    try:
+        return fetch_fred_csv_latest(series_id)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"FRED CSV: {e}")
+    raise RuntimeError("; ".join(errors))
+
+
+def fetch_nyfed_target_upper():
+    """Upper bound of the FOMC target range from the New York Fed's latest
+    effective fed funds rate record (public API, no key)."""
+    resp = requests.get(NYFED_EFFR_URL, headers={**HEADERS, "Accept": "application/json"}, timeout=15)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"NY Fed returned HTTP {resp.status_code}")
+    for rec in resp.json().get("refRates", []):
+        upper = rec.get("targetRateTo")
+        if isinstance(upper, (int, float)):
+            return {"rate": _format_rate(upper), "as_of": rec.get("effectiveDate", "")}
+    raise RuntimeError("NY Fed EFFR record has no target range")
+
+
+def fetch_fed_rate():
+    """US Fed Funds target rate (upper bound): FRED series DFEDTARU (keyed
+    API or public CSV), then the New York Fed's target range."""
+    errors = []
+    try:
+        return fetch_fred_latest("DFEDTARU")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"FRED DFEDTARU: {e}")
+    try:
+        return fetch_nyfed_target_upper()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"NY Fed: {e}")
+    raise RuntimeError("; ".join(errors))
+
+
+def fetch_us_deposit_rate():
+    """US deposit rate: FRED's national 12-month CD rate (keyed API or
+    public CSV), otherwise TradingEconomics as before."""
+    errors = []
+    try:
+        return fetch_fred_latest(US_DEPOSIT_FRED_SERIES)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"FRED {US_DEPOSIT_FRED_SERIES}: {e}")
     try:
         return fetch_te_deposit_rate("united-states")
     except Exception as e:  # noqa: BLE001

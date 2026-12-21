@@ -18,7 +18,7 @@ email shows both side by side so that's clear at a glance.
 
 | Central bank | Policy rate | Deposit rate | Source |
 |---|---|---|---|
-| US Federal Reserve | Fed Funds target rate | National 12-month CD rate | FRED API (both, needs a free key; deposit falls back to TradingEconomics) |
+| US Federal Reserve | Fed Funds target rate | National 12-month CD rate | FRED public CSV (both, no key needed; FRED API used instead if `FRED_API_KEY` is set). Fed rate falls back to the New York Fed's target range, deposit to TradingEconomics |
 | European Central Bank | Main refinancing rate | Avg. commercial deposit rate | ECB Statistical Data Warehouse API (policy) + TradingEconomics (deposit) |
 | Bank of England | Bank Rate | Avg. commercial deposit rate | BOE public statistics page (policy) + TradingEconomics (deposit) |
 | Bank of Japan | Policy rate | Avg. commercial deposit rate | TradingEconomics (both, scraped) |
@@ -178,7 +178,8 @@ rate, not a cached one.
    - `requirements.txt`
    - `.github/workflows/send-interest-rate.yml`
 
-4. **Get a free FRED API key** (needed for the Fed rate):
+4. **(Optional) Get a free FRED API key.** Not needed: without it the bot reads
+   FRED's public CSV download. A key only switches it to the FRED API:
    - https://fred.stlouisfed.org/docs/api/api_key.html
 
 5. **Create a Gmail App Password** (your normal Gmail password won't work):
@@ -188,11 +189,11 @@ rate, not a cached one.
 
 6. **Add your secrets to the repo** (this keeps your email/password/key out of the code):
    - In your repo: Settings -> Secrets and variables -> Actions -> "New repository secret"
-   - Add four secrets:
+   - Add three secrets (plus an optional fourth):
      - `GMAIL_ADDRESS` = your Gmail address
      - `GMAIL_APP_PASSWORD` = the 16-character app password from step 5
      - `INTEREST_RATE_RECIPIENT` = the email address that should receive the summary
-     - `FRED_API_KEY` = the key from step 4
+     - `FRED_API_KEY` = the key from step 4 (optional)
 
 7. **Test it manually**
    - Go to the "Actions" tab in your repo
@@ -246,7 +247,7 @@ If you'd rather run this on your own machine instead of GitHub Actions:
 
 ```
 pip install -r requirements.txt
-export FRED_API_KEY="your_fred_key"
+export FRED_API_KEY="your_fred_key"   # optional
 export GMAIL_ADDRESS="you@gmail.com"
 export GMAIL_APP_PASSWORD="xxxx xxxx xxxx xxxx"
 export INTEREST_RATE_RECIPIENT="you@gmail.com"

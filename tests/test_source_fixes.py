@@ -104,9 +104,10 @@ if __name__ == "__main__":
 
 
 class FakeResponse:
-    def __init__(self, payload, status=200):
+    def __init__(self, payload, status=200, text=""):
         self._payload = payload
         self.status_code = status
+        self.text = text
 
     def json(self):
         return self._payload
@@ -143,6 +144,7 @@ class FredAndEmptyTerms(unittest.TestCase):
 
     def test_us_deposit_falls_back_to_tradingeconomics(self):
         with mock.patch.object(emailer, "FRED_API_KEY", ""), \
+                mock.patch.object(emailer, "fetch_fred_csv_latest", side_effect=RuntimeError("csv down")), \
                 mock.patch.object(emailer, "fetch_te_deposit_rate",
                                   return_value={"rate": "0.50%", "as_of": "2025"}) as te:
             self.assertEqual(emailer.fetch_us_deposit_rate()["rate"], "0.50%")
@@ -150,10 +152,11 @@ class FredAndEmptyTerms(unittest.TestCase):
 
     def test_us_deposit_error_names_both_sources(self):
         with mock.patch.object(emailer, "FRED_API_KEY", ""), \
+                mock.patch.object(emailer, "fetch_fred_csv_latest", side_effect=RuntimeError("csv down")), \
                 mock.patch.object(emailer, "fetch_te_deposit_rate", side_effect=RuntimeError("no page")):
             with self.assertRaises(RuntimeError) as ctx:
                 emailer.fetch_us_deposit_rate()
-        self.assertIn("FRED_API_KEY not set", str(ctx.exception))
+        self.assertIn("csv down", str(ctx.exception))
         self.assertIn("no page", str(ctx.exception))
 
     def test_drop_empty_terms(self):
@@ -163,6 +166,74 @@ class FredAndEmptyTerms(unittest.TestCase):
             {"term": "1 tháng", "counter": "-", "online": "4.50%"},
         ]
         self.assertEqual([t["term"] for t in emailer.drop_empty_terms(terms)], ["6 Tháng", "1 tháng"])
+
+
+FRED_CSV = """observation_date,DFEDTARU
+2026-12-17,4.25
+2026-12-18,4.25
+2026-12-19,4.00
+2026-12-20,.
+2026-12-21,
+"""
+
+
+class FredWithoutKey(unittest.TestCase):
+    def test_parse_csv_takes_newest_numeric_row(self):
+        self.assertEqual(emailer.parse_fred_csv(FRED_CSV, "DFEDTARU"),
+                         {"rate": "4.00%", "as_of": "2026-12-19"})
+
+    def test_parse_csv_old_date_header(self):
+        text = "DATE,NDR12MCD\n2026-10-01,1.92\n2026-11-01,1.89\n"
+        self.assertEqual(emailer.parse_fred_csv(text, "NDR12MCD"),
+                         {"rate": "1.89%", "as_of": "2026-11-01"})
+
+    def test_parse_csv_without_numbers_raises(self):
+        with self.assertRaises(RuntimeError):
+            emailer.parse_fred_csv("observation_date,X\n2026-12-20,.\n", "X")
+        with self.assertRaises(RuntimeError):
+            emailer.parse_fred_csv("<html>error</html>", "X")
+
+    def test_no_key_reads_public_csv(self):
+        with mock.patch.object(emailer, "FRED_API_KEY", ""), \
+                mock.patch.object(emailer.requests, "get",
+                                  return_value=FakeResponse({}, text=FRED_CSV)) as get:
+            self.assertEqual(emailer.fetch_fed_rate(), {"rate": "4.00%", "as_of": "2026-12-19"})
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args[0], emailer.FRED_CSV_URL)
+        self.assertEqual(get.call_args.kwargs["params"]["id"], "DFEDTARU")
+        self.assertNotIn("api_key", get.call_args.kwargs["params"])
+
+    def test_api_failure_falls_back_to_csv(self):
+        responses = [FakeResponse({}, status=400), FakeResponse({}, text=FRED_CSV)]
+        with mock.patch.object(emailer, "FRED_API_KEY", "secretkey123"), \
+                mock.patch.object(emailer.requests, "get", side_effect=responses) as get:
+            self.assertEqual(emailer.fetch_fred_latest("DFEDTARU")["rate"], "4.00%")
+        self.assertEqual(get.call_count, 2)
+        self.assertNotIn("api_key", get.call_args.kwargs["params"])
+
+    def test_fed_rate_falls_back_to_new_york_fed(self):
+        nyfed = {"refRates": [{"effectiveDate": "2026-12-17", "type": "EFFR", "percentRate": 4.14,
+                               "targetRateFrom": 4.0, "targetRateTo": 4.25}]}
+        with mock.patch.object(emailer, "fetch_fred_latest", side_effect=RuntimeError("fred down")), \
+                mock.patch.object(emailer.requests, "get", return_value=FakeResponse(nyfed)) as get:
+            self.assertEqual(emailer.fetch_fed_rate(), {"rate": "4.25%", "as_of": "2026-12-17"})
+        self.assertEqual(get.call_args.args[0], emailer.NYFED_EFFR_URL)
+
+    def test_fed_rate_error_names_both_sources(self):
+        with mock.patch.object(emailer, "fetch_fred_latest", side_effect=RuntimeError("fred down")), \
+                mock.patch.object(emailer.requests, "get", return_value=FakeResponse({}, status=503)):
+            with self.assertRaises(RuntimeError) as ctx:
+                emailer.fetch_fed_rate()
+        self.assertIn("fred down", str(ctx.exception))
+        self.assertIn("NY Fed", str(ctx.exception))
+
+    def test_us_deposit_without_key_uses_csv(self):
+        text = "observation_date,NDR12MCD\n2026-11-01,1.89\n"
+        with mock.patch.object(emailer, "FRED_API_KEY", ""), \
+                mock.patch.object(emailer.requests, "get", return_value=FakeResponse({}, text=text)), \
+                mock.patch.object(emailer, "fetch_te_deposit_rate") as te:
+            self.assertEqual(emailer.fetch_us_deposit_rate(), {"rate": "1.89%", "as_of": "2026-11-01"})
+        te.assert_not_called()
 
 
 class CollectRatesWiring(unittest.TestCase):
