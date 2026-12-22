@@ -56,6 +56,7 @@ jobs:
           git fetch origin interest-rate-state:interest-rate-state 2>/dev/null || true
           git show interest-rate-state:last_rates.json > last_rates.json.tmp 2>/dev/null && mv last_rates.json.tmp last_rates.json || rm -f last_rates.json.tmp
           git show interest-rate-state:te_cache.json > te_cache.json.tmp 2>/dev/null && mv te_cache.json.tmp te_cache.json || rm -f te_cache.json.tmp
+          git show interest-rate-state:rate_history.csv > rate_history.csv.tmp 2>/dev/null && mv rate_history.csv.tmp rate_history.csv || rm -f rate_history.csv.tmp
 
       - name: Generate email
         env:
@@ -84,6 +85,7 @@ jobs:
           git reset
           git add last_rates.json 2>/dev/null || true
           git add te_cache.json 2>/dev/null || true
+          git add rate_history.csv 2>/dev/null || true
           git commit -m "Update rate state" --allow-empty
           git branch -f interest-rate-state interest-rate-state-new
           git push origin interest-rate-state -f

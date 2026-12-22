@@ -231,6 +231,16 @@ snapshot — stored in `last_rates.json` on a dedicated
 `interest-rate-state` branch the workflow creates/updates automatically —
 and skips the email if nothing changed.
 
+## Rate history and chart
+
+Every run also adds the rates that changed to `rate_history.csv` (`date,name,rate`,
+on the same `interest-rate-state` branch): each central bank's policy and deposit
+rate and each commercial bank's 12-month rate. The email's "Rate Changes" section
+draws the average 12-month rate and every rate that moved in the last 180 days, or
+says that none has. The bot kept no history before this, so the section fills up
+from the first run that has it. The chart is an inline PNG from `botchart.py`
+(shared with the other bots, original in `emailer-dashboard`): Gmail removes SVG.
+
 ## Notes
 
 - GitHub Actions free tier includes 2,000 minutes/month for private repos —

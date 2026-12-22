@@ -47,6 +47,7 @@ Optional environment variables:
 import os
 import re
 import sys
+import csv
 import json
 import html
 import time
@@ -60,6 +61,7 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+import botchart
 import botkit
 
 # --- Config -----------------------------------------------------------------
@@ -1552,6 +1554,100 @@ def save_rates(results):
         json.dump(snapshot, f)
 
 
+# --- Rate history and its chart -----------------------------------------------
+
+RATE_HISTORY_FILE = "rate_history.csv"  # date,name,rate: a row only when a rate changes
+CHART_FILE = "email_chart.png"
+CHART_DAYS = 180
+CHART_PANELS = 8
+AVERAGE_NAME = "Average, 12-month deposit"
+
+
+def rate_number(rate):
+    """"5,4%" -> 5.4; "4.25% - 4.50%" -> 4.5 (the top of a range); None if there is no number."""
+    numbers = _NUMBER_RE.findall(str(rate or "").replace(",", ".").replace(" - ", " "))
+    return max(float(n) for n in numbers) if numbers else None
+
+
+def rates_to_track(results):
+    """{name: percent} of every rate that came back this run: each central
+    bank's policy and deposit rate, and each commercial bank's 12-month rate
+    (the online one, usually the best on offer)."""
+    out = {}
+    for name, r in results.get("central_banks", {}).items():
+        for kind in ("policy", "deposit"):
+            if r.get(kind, {}).get("ok"):
+                out[f"{name}, {kind}"] = rate_number(r[kind]["rate"])
+    for name, r in results.get("commercial_banks", {}).items():
+        if r.get("ok"):
+            term = next((t for t in r.get("terms") or [] if term_months(t["term"]) == 12), {})
+            out[f"{name}, 12-month"] = rate_number(term.get("online")) or rate_number(term.get("counter"))
+    return {name: value for name, value in out.items() if value is not None}
+
+
+def load_rate_history():
+    """{name: [(day, rate), ...]}, oldest first."""
+    history = {}
+    if os.path.exists(RATE_HISTORY_FILE):
+        with open(RATE_HISTORY_FILE, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                history.setdefault(row.get("name"), []).append((row.get("date"), row.get("rate")))
+    return {name: botchart.daily_last(rows) for name, rows in history.items() if name}
+
+
+def update_rate_history(results):
+    """Adds this run's rates to RATE_HISTORY_FILE where they differ from the
+    last ones, and returns the whole history. A source that failed this run
+    adds nothing, so its last rate simply holds."""
+    history = load_rate_history()
+    today = now_vn().date()
+    for name, value in rates_to_track(results).items():
+        rows = history.setdefault(name, [])
+        if not rows or rows[-1][1] != value:
+            history[name] = botchart.daily_last(rows + [(today, value)])
+    with open(RATE_HISTORY_FILE, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["date", "name", "rate"])
+        writer.writerows([day.isoformat(), name, rate] for name, rows in history.items() for day, rate in rows)
+    return history
+
+
+def average_series(history):
+    """The commercial banks' average 12-month rate on each day it changed. Only
+    banks recorded from the first day count, so a bank that is added or comes
+    back later does not move the average."""
+    banks = [rows for name, rows in history.items() if name.endswith(", 12-month") and rows]
+    if not banks:
+        return []
+    first = min(rows[0][0] for rows in banks)
+    banks = [rows for rows in banks if rows[0][0] == first]
+    days = sorted({day for rows in banks for day, _ in rows})
+    return [(day, sum([v for d, v in rows if d <= day][-1] for rows in banks) / len(banks)) for day in days]
+
+
+def history_chart(history):
+    """The average 12-month deposit rate and every rate that changed in the
+    last CHART_DAYS days, biggest change first. Rates move rarely, so flat
+    lines are named in words instead of drawn. Returns
+    botchart.email_chart()'s {"png", "html", "text"}."""
+    today = now_vn().date()
+
+    def panel(name, rows):
+        return botchart.panel(name, rows, unit="%", decimals=2, days=CHART_DAYS, today=today,
+                              step=True, numbers="en")
+
+    panels = botchart.enough(panel(name, rows) for name, rows in history.items())
+    moved = sorted((p for p in panels if p["low"] != p["high"]),
+                   key=lambda p: abs(p["last"] - p["first"]), reverse=True)
+    if panels and not moved:
+        since = min(p["since"] for p in panels).strftime("%d %b %Y")
+        text = f"None of the {len(panels)} tracked rates has changed since {since}, so there is no chart to draw."
+        return {"png": None, "html": f'<p style="margin:0;font-size:13px;color:#596170;">{text}</p>', "text": [text]}
+    average = panel(AVERAGE_NAME, average_series(history))
+    return botchart.email_chart("ratechart", ([average] if average else []) + moved[:CHART_PANELS - 1], lang="en",
+                                note="Only rates that changed are drawn." if moved else "")
+
+
 def prev_entry(previous_rates, name):
     """Backward-compat across two prior state-file formats: the oldest
     stored a flat rate string per bank ({name: "4.5%"}); the version right
@@ -1800,7 +1896,7 @@ def is_stale_annual(as_of):
     return int(match.group()) < now_vn().year - 1
 
 
-def format_email_body(results, previous_rates):
+def format_email_body(results, previous_rates, chart=None):
     central_banks = results.get("central_banks", {})
     commercial_banks = results.get("commercial_banks", {})
     special_products = results.get("special_products", {})
@@ -1868,6 +1964,9 @@ def format_email_body(results, previous_rates):
         prev_val = prev_special_rate(previous_rates, name)
         lines.append(f"{name:<40} | {cell(r, prev_val)}")
 
+    if chart:
+        lines += ["", f"Changes over the last {CHART_DAYS} days:"] + chart["text"]
+
     lines.append("")
     lines.append("Policy rate sources:")
     for name, url in SOURCES:
@@ -1891,7 +1990,7 @@ def format_email_body(results, previous_rates):
 FONT_STACK = "-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica Neue,Arial,sans-serif"
 
 
-def format_email_html(results, previous_rates):
+def format_email_html(results, previous_rates, chart=None):
     """Email-client-safe HTML version of the summary. Gmail (and most other
     webmail clients) strip <style> blocks and CSS classes, so every style
     here is applied inline on the element itself, and layout uses nested
@@ -2073,6 +2172,14 @@ def format_email_html(results, previous_rates):
         for i, (name, _url) in enumerate(COMMERCIAL_BANK_SOURCES)
     ]
 
+    chart_table = f"""
+      <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0"
+             style="max-width:640px;width:100%;background:{WHITE};border-radius:8px;
+                    overflow:hidden;border:1px solid {BORDER};margin-top:16px;">
+        {section_header("", "Rate Changes", f"Last {CHART_DAYS} days", INDIGO, INDIGO_TINT)}
+        <tr><td style="padding:16px;font-family:{FONT_STACK};">{chart["html"]}</td></tr>
+      </table>""" if chart else ""
+
     special_rows_html = []
     for i, (name, _url) in enumerate(SPECIAL_PRODUCT_SOURCES):
         r = special_products.get(name, {})
@@ -2141,6 +2248,8 @@ def format_email_html(results, previous_rates):
         </tr>
       </table>
 
+      {chart_table}
+
       <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0"
              style="max-width:640px;width:100%;background:{WHITE};border-radius:8px;
                     overflow:hidden;border:1px solid {BORDER};margin-top:16px;">
@@ -2194,12 +2303,13 @@ def format_email_html(results, previous_rates):
 # --- Email ------------------------------------------------------------------
 
 
-def send_email(text_body, html_body):
+def send_email(text_body, html_body, chart_png=None):
     subject = f"Interest Rate Summary - {now_vn().strftime('%Y-%m-%d %H:%M')}"
     # Plain text first, HTML second (botkit does this) - email clients render
     # the last part that they support, so HTML wins in modern clients while
     # plain text still works as a fallback everywhere else.
-    msg = botkit.build_email(subject, GMAIL_ADDRESS, INTEREST_RATE_RECIPIENT, text_body, html_body)
+    msg = botkit.build_email(subject, GMAIL_ADDRESS, INTEREST_RATE_RECIPIENT, text_body, html_body,
+                             inline_images=[("ratechart", chart_png, "chart.png")] if chart_png else ())
     botkit.send_email(msg, GMAIL_ADDRESS, GMAIL_APP_PASSWORD, [INTEREST_RATE_RECIPIENT])
 
 
@@ -2235,6 +2345,10 @@ def rate_status(results):
 
 
 def cmd_generate():
+    # A chart left by an earlier run must not go out with this run's email.
+    if os.path.exists(CHART_FILE):
+        os.remove(CHART_FILE)
+
     results = collect_rates()
     ok_count, failed = rate_status(results)
     if ok_count == 0:
@@ -2246,6 +2360,7 @@ def cmd_generate():
     if failed:
         report_status("warning", f"{len(failed)} nguồn lãi suất lỗi: {', '.join(failed)}.")
     previous_rates = load_previous_rates()
+    history = update_rate_history(results)
 
     if SEND_ONLY_ON_CHANGE and not has_changed(results, previous_rates):
         print("No rate changes since last run, skipping email.")
@@ -2254,8 +2369,12 @@ def cmd_generate():
         save_rates(results)
         return
 
-    text_body = format_email_body(results, previous_rates)
-    html_body = format_email_html(results, previous_rates)
+    chart = history_chart(history)
+    if chart["png"]:
+        with open(CHART_FILE, "wb") as f:
+            f.write(chart["png"])
+    text_body = format_email_body(results, previous_rates, chart)
+    html_body = format_email_html(results, previous_rates, chart)
 
     with open(EMAIL_BODY_FILE, "w") as f:
         f.write(text_body)
@@ -2284,7 +2403,12 @@ def cmd_send():
         print("GMAIL_ADDRESS / GMAIL_APP_PASSWORD / INTEREST_RATE_RECIPIENT not set, skipping send.")
         return
 
-    send_email(text_body, html_body)
+    chart_png = None
+    if "cid:ratechart" in html_body and os.path.exists(CHART_FILE):
+        with open(CHART_FILE, "rb") as f:
+            chart_png = f.read()
+
+    send_email(text_body, html_body, chart_png)
     print("Email sent.")
 
 
