@@ -95,6 +95,12 @@ class TpbankPage(unittest.TestCase):
             {"term": "12 tháng", "counter": "-", "online": "5.50%"},
         ])
 
+    def test_decomposed_accents(self):
+        # TPBank's real page writes its column names with decomposed accents.
+        import unicodedata
+        html = unicodedata.normalize("NFD", TPBANK_HTML)
+        self.assertEqual(len(emailer.parse_tpbank_rate_table(soup(html))), 3)
+
     def test_no_table_gives_empty(self):
         self.assertEqual(emailer.parse_tpbank_rate_table(soup("<p>Lãi suất</p>")), [])
 

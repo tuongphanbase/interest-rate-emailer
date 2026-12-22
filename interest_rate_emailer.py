@@ -1131,6 +1131,12 @@ def _month_term(label):
     return f"{int(match.group(1))} tháng" if match else None
 
 
+def _fold(text):
+    """Text for matching: composed accents (TPBank's page writes them
+    decomposed), lower case."""
+    return unicodedata.normalize("NFC", text or "").casefold()
+
+
 def parse_tpbank_rate_table(soup):
     """TPBank's "Lãi suất" page (tpb.vn/cong-cu-tinh-toan/lai-suat) shows
     the personal deposit table with columns KÌ HẠN | TIẾT KIỆM TRƯỜNG AN LỘC
@@ -1139,11 +1145,11 @@ def parse_tpbank_rate_table(soup):
     product doesn't offer is a blank cell, shown as "-"."""
     for table in soup.find_all("table"):
         rows = [[c.get_text(" ", strip=True) for c in r.find_all(["th", "td"])] for r in table.find_all("tr")]
-        header = next((r for r in rows if any("điện tử" in c.casefold() for c in r)), None)
+        header = next((r for r in rows if any("điện tử" in _fold(c) for c in r)), None)
         if not header:
             continue
-        online_i = next(i for i, c in enumerate(header) if "điện tử" in c.casefold())
-        counter_i = next((i for i, c in enumerate(header) if "cuối kỳ" in c.casefold()), None)
+        online_i = next(i for i, c in enumerate(header) if "điện tử" in _fold(c))
+        counter_i = next((i for i, c in enumerate(header) if "cuối kỳ" in _fold(c)), None)
         terms = []
         for row in rows:
             if len(row) != len(header) or row is header:
@@ -1278,7 +1284,7 @@ def parse_mb_rate_table(soup):
     currencies; only the first VND table is read."""
     for table in soup.find_all("table"):
         rows = [[c.get_text(" ", strip=True) for c in r.find_all(["th", "td"])] for r in table.find_all("tr")]
-        head = " ".join(" ".join(r) for r in rows[:2]).casefold()
+        head = _fold(" ".join(" ".join(r) for r in rows[:2]))
         if "kỳ hạn" not in head or "dưới 1 tỷ" not in head:
             continue
         terms = []
