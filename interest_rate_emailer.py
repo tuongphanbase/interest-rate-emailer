@@ -1306,6 +1306,10 @@ def fetch_mb_official_rates():
         wait_selector="text=Xem trước",
         click_selector="text=Xem trước",
         after_click_selector="table:has-text('dưới 1 tỷ')",
+        # MB's page is slow from GitHub's runners: one Check sources run read
+        # it in 54 s, the next timed out at 40 s on every try.
+        goto_timeout_ms=60000,
+        selector_timeout_ms=75000,
     )
     soup = BeautifulSoup(rendered_html, "html.parser")
     terms = parse_mb_rate_table(soup)
