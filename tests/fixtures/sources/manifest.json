@@ -1,12 +1,12 @@
 {
- "captured_at": "2026-12-22T09:26:16Z",
+ "captured_at": "2026-12-22T09:31:10Z",
  "checks": {
   "24hmoney.vn BIDV": {
    "error": null,
    "requests": [
     "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/bidv"
    ],
-   "seconds": 1.5,
+   "seconds": 1.8,
    "status": "answered"
   },
   "24hmoney.vn VPBank": {
@@ -14,7 +14,7 @@
    "requests": [
     "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/vpbank"
    ],
-   "seconds": 1.0,
+   "seconds": 1.4,
    "status": "answered"
   },
   "ACB site": {
@@ -22,7 +22,7 @@
    "requests": [
     "CALL render_js_page https://acb.com.vn/lai-suat-tien-gui"
    ],
-   "seconds": 53.7,
+   "seconds": 17.2,
    "status": "answered"
   },
   "Bank of England rate": {
@@ -30,7 +30,7 @@
    "requests": [
     "GET https://www.bankofengland.co.uk/boeapps/database/Bank-Rate.asp"
    ],
-   "seconds": 0.7,
+   "seconds": 0.4,
    "status": "answered"
   },
   "China rate (TradingEconomics)": {
@@ -38,16 +38,14 @@
    "requests": [
     "GET https://tradingeconomics.com/china/interest-rate"
    ],
-   "seconds": 0.2,
+   "seconds": 0.3,
    "status": "answered"
   },
   "ECB rate": {
-   "error": null,
-   "requests": [
-    "GET https://data-api.ecb.europa.eu/service/data/FM/D.U2.EUR.4F.KR.MRR_FR.LEV?lastNObservations=1&format=jsondata"
-   ],
-   "seconds": 0.6,
-   "status": "answered"
+   "error": "ReadTimeout: HTTPSConnectionPool(host='data-api.ecb.europa.eu', port=443): Read timed out. (read timeout=15)",
+   "requests": [],
+   "seconds": 15.5,
+   "status": "unreachable"
   },
   "HDBank site": {
    "error": null,
@@ -56,7 +54,7 @@
     "GET https://cdn.hdbank.com.vn/hdbank-file/document/20261216BIEULAISUATTIENGUIKHACHHANGCANHANKHCNWEBSITE_1797334403276.pdf",
     "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/hdbank"
    ],
-   "seconds": 8.2,
+   "seconds": 8.0,
    "status": "answered"
   },
   "Japan rate (TradingEconomics)": {
@@ -72,7 +70,7 @@
    "requests": [
     "CALL render_js_page https://www.mbbank.com.vn/ho-tro/bieu-lai-suat?tab=lai-suat-huy-dong"
    ],
-   "seconds": 54.0,
+   "seconds": 6.5,
    "status": "answered"
   },
   "Sacombank site": {
@@ -80,15 +78,18 @@
    "requests": [
     "GET https://www.sacombank.com.vn/content/dam/sacombank/files/cong-cu/lai-suat/tien-gui/khcn/SACOMBANK_LAISUATNIEMYETTAIQUAY_KHCN_VIE.pdf"
    ],
-   "seconds": 1.5,
+   "seconds": 1.3,
    "status": "answered"
   },
   "TPBank site": {
    "error": null,
    "requests": [
+    "GET https://tpb.vn/cong-cu-tinh-toan/lai-suat",
+    "GET https://tpb.vn/wps/wcm/connect/tpbank_data/sa-website/ty-gia-lai-suat-cong-cu-tinh-toan/lai-xuat/danh-cho-khach-hang-ca-nhan?source=library&srv=cmpnt&cmpntid=c3723702-cc5e-43bc-8123-867223571d0a",
+    "CALL render_js_page https://tpb.vn/cong-cu-tinh-toan/lai-suat",
     "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/tpbank"
    ],
-   "seconds": 156.7,
+   "seconds": 16.3,
    "status": "answered"
   },
   "Techcombank CD": {
@@ -96,7 +97,7 @@
    "requests": [
     "GET https://techcombank.com/en/personal/save/certificate-of-deposit"
    ],
-   "seconds": 1.6,
+   "seconds": 1.0,
    "status": "answered"
   },
   "Techcombank site": {
@@ -105,7 +106,7 @@
     "CALL render_js_page https://techcombank.com/en/tools-utilities/interest-rates",
     "GET https://techcombank.com/content/dam/techcombank/public-site/documents/tcb-bieu-lai-suat-tien-gui-tiet-kiem-tien-gui-co-ky-han-20261203.pdf"
    ],
-   "seconds": 6.4,
+   "seconds": 6.5,
    "status": "answered"
   },
   "US Fed rate (FRED or New York Fed)": {
@@ -113,13 +114,13 @@
    "requests": [
     "GET https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json"
    ],
-   "seconds": 20.1,
+   "seconds": 20.3,
    "status": "answered"
   },
   "US deposit rate (FRED)": {
    "error": "RuntimeError: FRED CSV: HTTPSConnectionPool(host='fred.stlouisfed.org', port=443): Read timed out. (read timeout=20)",
    "requests": [],
-   "seconds": 20.0,
+   "seconds": 20.1,
    "status": "unreachable"
   },
   "VPBank site": {
@@ -129,7 +130,7 @@
     "GET https://www.vpbank.com.vn/-/media/vpbank-latest/tai-lieu-bieu-mau/lai-suat-huy-dong/khcn/2026/2.-20261126-Phu-luc-BLS-niem-yet.pdf",
     "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/vpbank"
    ],
-   "seconds": 8.4,
+   "seconds": 7.5,
    "status": "answered"
   },
   "Vietcombank CD": {
@@ -145,7 +146,7 @@
    "requests": [
     "CALL render_js_page https://www.vietcombank.com.vn/en/Personal/Cong-cu-Tien-ich/KHCN---Lai-suat"
    ],
-   "seconds": 9.5,
+   "seconds": 6.1,
    "status": "answered"
   },
   "VietinBank site": {
@@ -153,7 +154,7 @@
    "requests": [
     "CALL render_js_page https://www.vietinbank.vn/lai-suat-khcn"
    ],
-   "seconds": 5.1,
+   "seconds": 4.7,
    "status": "answered"
   },
   "Vietnam deposit rate (TradingEconomics)": {
@@ -161,7 +162,7 @@
    "requests": [
     "GET https://tradingeconomics.com/vietnam/deposit-interest-rate"
    ],
-   "seconds": 0.2,
+   "seconds": 0.8,
    "status": "answered"
   },
   "Vietnam rate (TradingEconomics)": {
@@ -169,49 +170,54 @@
    "requests": [
     "GET https://tradingeconomics.com/vietnam/interest-rate"
    ],
-   "seconds": 0.3,
+   "seconds": 0.1,
    "status": "answered"
   }
  },
  "responses": {
   "CALL render_js_page https://acb.com.vn/lai-suat-tien-gui": {
    "call": "render_js_page",
-   "file": "017-render_js_page-acb-com-vn-lai-suat-tien-gui.html.gz",
+   "file": "016-render_js_page-acb-com-vn-lai-suat-tien-gui.html.gz",
    "status": 200
   },
   "CALL render_js_page https://hdbank.com.vn/vi/personal/cong-cu/interest-rate": {
    "call": "render_js_page",
-   "file": "018-render_js_page-hdbank-com-vn-vi-personal-cong-cu-interest-rate.html.gz",
+   "file": "017-render_js_page-hdbank-com-vn-vi-personal-cong-cu-interest-rate.html.gz",
    "status": 200
   },
   "CALL render_js_page https://techcombank.com/en/tools-utilities/interest-rates": {
    "call": "render_js_page",
-   "file": "013-render_js_page-techcombank-com-en-tools-utilities-interest-rates.html.gz",
+   "file": "012-render_js_page-techcombank-com-en-tools-utilities-interest-rates.html.gz",
+   "status": 200
+  },
+  "CALL render_js_page https://tpb.vn/cong-cu-tinh-toan/lai-suat": {
+   "call": "render_js_page",
+   "file": "022-render_js_page-tpb-vn-cong-cu-tinh-toan-lai-suat.html.gz",
    "status": 200
   },
   "CALL render_js_page https://www.mbbank.com.vn/ho-tro/bieu-lai-suat?tab=lai-suat-huy-dong": {
    "call": "render_js_page",
-   "file": "022-render_js_page-www-mbbank-com-vn-ho-tro-bieu-lai-suat.html.gz",
+   "file": "024-render_js_page-www-mbbank-com-vn-ho-tro-bieu-lai-suat.html.gz",
    "status": 200
   },
   "CALL render_js_page https://www.vietcombank.com.vn/en/Personal/Cong-cu-Tien-ich/KHCN---Lai-suat": {
    "call": "render_js_page",
-   "file": "012-render_js_page-www-vietcombank-com-vn-en-Personal-Cong-cu-Tien-ich-KHCN-Lai.html.gz",
+   "file": "011-render_js_page-www-vietcombank-com-vn-en-Personal-Cong-cu-Tien-ich-KHCN-Lai.html.gz",
    "status": 200
   },
   "CALL render_js_page https://www.vietinbank.vn/lai-suat-khcn": {
    "call": "render_js_page",
-   "file": "015-render_js_page-www-vietinbank-vn-lai-suat-khcn.html.gz",
+   "file": "014-render_js_page-www-vietinbank-vn-lai-suat-khcn.html.gz",
    "status": 200
   },
   "CALL render_js_page https://www.vpbank.com.vn/tai-lieu-bieu-mau?path=%2Ftai-lieu-bieu-mau%2Flai-suat-huy-dong%2Fkhach-hang-ca-nhan%2F2026&category=%2Ftai-lieu-bieu-mau%2Flai-suat-huy-dong": {
    "call": "render_js_page",
-   "file": "023-render_js_page-www-vpbank-com-vn-tai-lieu-bieu-mau.html.gz",
+   "file": "025-render_js_page-www-vpbank-com-vn-tai-lieu-bieu-mau.html.gz",
    "status": 200
   },
   "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/bidv": {
    "encoding": "utf-8",
-   "file": "008-24hmoney-vn-lai-suat-gui-ngan-hang-bidv.html.gz",
+   "file": "007-24hmoney-vn-lai-suat-gui-ngan-hang-bidv.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -220,7 +226,7 @@
   },
   "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/hdbank": {
    "encoding": "utf-8",
-   "file": "020-24hmoney-vn-lai-suat-gui-ngan-hang-hdbank.html.gz",
+   "file": "019-24hmoney-vn-lai-suat-gui-ngan-hang-hdbank.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -229,7 +235,7 @@
   },
   "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/tpbank": {
    "encoding": "utf-8",
-   "file": "021-24hmoney-vn-lai-suat-gui-ngan-hang-tpbank.html.gz",
+   "file": "023-24hmoney-vn-lai-suat-gui-ngan-hang-tpbank.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -238,7 +244,7 @@
   },
   "GET https://24hmoney.vn/lai-suat-gui-ngan-hang/vpbank": {
    "encoding": "utf-8",
-   "file": "009-24hmoney-vn-lai-suat-gui-ngan-hang-vpbank.html.gz",
+   "file": "008-24hmoney-vn-lai-suat-gui-ngan-hang-vpbank.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -247,22 +253,12 @@
   },
   "GET https://cdn.hdbank.com.vn/hdbank-file/document/20261216BIEULAISUATTIENGUIKHACHHANGCANHANKHCNWEBSITE_1797334403276.pdf": {
    "encoding": "utf-8",
-   "file": "019-cdn-hdbank-com-vn-hdbank-file-document-20261216BIEULAISUATTI.json.gz",
+   "file": "018-cdn-hdbank-com-vn-hdbank-file-document-20261216BIEULAISUATTI.json.gz",
    "headers": {
     "content-type": "application/json"
    },
    "status": 200,
    "url": "https://cdn.hdbank.com.vn/hdbank-file/document/20261216BIEULAISUATTIENGUIKHACHHANGCANHANKHCNWEBSITE_1797334403276.pdf"
-  },
-  "GET https://data-api.ecb.europa.eu/service/data/FM/D.U2.EUR.4F.KR.MRR_FR.LEV?lastNObservations=1&format=jsondata": {
-   "encoding": null,
-   "file": "002-data-api-ecb-europa-eu-service-data-FM-D-U2-EUR-4F-KR-MRR-FR.json.gz",
-   "headers": {
-    "content-type": "application/vnd.sdmx.data+json;version=1.0.0-wd",
-    "last-modified": "Tue, 22 Dec 2026 00:37:00 GMT"
-   },
-   "status": 200,
-   "url": "https://data-api.ecb.europa.eu/service/data/FM/D.U2.EUR.4F.KR.MRR_FR.LEV?lastNObservations=1&format=jsondata"
   },
   "GET https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json": {
    "encoding": "utf-8",
@@ -275,7 +271,7 @@
   },
   "GET https://techcombank.com/content/dam/techcombank/public-site/documents/tcb-bieu-lai-suat-tien-gui-tiet-kiem-tien-gui-co-ky-han-20261203.pdf": {
    "encoding": null,
-   "file": "014-techcombank-com-content-dam-techcombank-public-site-document.pdf.gz",
+   "file": "013-techcombank-com-content-dam-techcombank-public-site-document.pdf.gz",
    "headers": {
     "content-type": "application/pdf",
     "last-modified": "Fri, 04 Dec 2026 07:58:15 GMT"
@@ -285,17 +281,35 @@
   },
   "GET https://techcombank.com/en/personal/save/certificate-of-deposit": {
    "encoding": "utf-8",
-   "file": "011-techcombank-com-en-personal-save-certificate-of-deposit.html.gz",
+   "file": "010-techcombank-com-en-personal-save-certificate-of-deposit.html.gz",
    "headers": {
     "content-type": "text/html;charset=utf-8",
-    "last-modified": "Fri, 30 Oct 2026 03:35:20 GMT"
+    "last-modified": "Fri, 30 Oct 2026 02:59:51 GMT"
    },
    "status": 200,
    "url": "https://techcombank.com/en/personal/save/certificate-of-deposit"
   },
+  "GET https://tpb.vn/cong-cu-tinh-toan/lai-suat": {
+   "encoding": "UTF-8",
+   "file": "020-tpb-vn-cong-cu-tinh-toan-lai-suat.html.gz",
+   "headers": {
+    "content-type": "text/html; charset=UTF-8"
+   },
+   "status": 200,
+   "url": "https://tpb.vn/cong-cu-tinh-toan/lai-suat"
+  },
+  "GET https://tpb.vn/wps/wcm/connect/tpbank_data/sa-website/ty-gia-lai-suat-cong-cu-tinh-toan/lai-xuat/danh-cho-khach-hang-ca-nhan?source=library&srv=cmpnt&cmpntid=c3723702-cc5e-43bc-8123-867223571d0a": {
+   "encoding": "UTF-8",
+   "file": "021-tpb-vn-wps-wcm-connect-tpbank-data-sa-website-ty-gia-lai-sua.html.gz",
+   "headers": {
+    "content-type": "text/html; charset=UTF-8"
+   },
+   "status": 200,
+   "url": "https://tpb.vn/wps/wcm/connect/tpbank_data/sa-website/ty-gia-lai-suat-cong-cu-tinh-toan/lai-xuat/danh-cho-khach-hang-ca-nhan?source=library&srv=cmpnt&cmpntid=c3723702-cc5e-43bc-8123-867223571d0a"
+  },
   "GET https://tradingeconomics.com/china/interest-rate": {
    "encoding": "utf-8",
-   "file": "005-tradingeconomics-com-china-interest-rate.html.gz",
+   "file": "004-tradingeconomics-com-china-interest-rate.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -304,7 +318,7 @@
   },
   "GET https://tradingeconomics.com/japan/interest-rate": {
    "encoding": "utf-8",
-   "file": "004-tradingeconomics-com-japan-interest-rate.html.gz",
+   "file": "003-tradingeconomics-com-japan-interest-rate.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -313,7 +327,7 @@
   },
   "GET https://tradingeconomics.com/vietnam/deposit-interest-rate": {
    "encoding": "utf-8",
-   "file": "007-tradingeconomics-com-vietnam-deposit-interest-rate.html.gz",
+   "file": "006-tradingeconomics-com-vietnam-deposit-interest-rate.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -322,7 +336,7 @@
   },
   "GET https://tradingeconomics.com/vietnam/interest-rate": {
    "encoding": "utf-8",
-   "file": "006-tradingeconomics-com-vietnam-interest-rate.html.gz",
+   "file": "005-tradingeconomics-com-vietnam-interest-rate.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -331,7 +345,7 @@
   },
   "GET https://www.bankofengland.co.uk/boeapps/database/Bank-Rate.asp": {
    "encoding": "ISO-8859-1",
-   "file": "003-www-bankofengland-co-uk-boeapps-database-Bank-Rate-asp.html.gz",
+   "file": "002-www-bankofengland-co-uk-boeapps-database-Bank-Rate-asp.html.gz",
    "headers": {
     "content-type": "text/html"
    },
@@ -340,7 +354,7 @@
   },
   "GET https://www.sacombank.com.vn/content/dam/sacombank/files/cong-cu/lai-suat/tien-gui/khcn/SACOMBANK_LAISUATNIEMYETTAIQUAY_KHCN_VIE.pdf": {
    "encoding": null,
-   "file": "016-www-sacombank-com-vn-content-dam-sacombank-files-cong-cu-lai.pdf.gz",
+   "file": "015-www-sacombank-com-vn-content-dam-sacombank-files-cong-cu-lai.pdf.gz",
    "headers": {
     "content-type": "application/pdf",
     "last-modified": "Mon, 19 Oct 2026 10:06:10 GMT"
@@ -350,7 +364,7 @@
   },
   "GET https://www.vietcombank.com.vn/vi-VN/KHCN/SPDV/Dau-tu/Chung-chi-tien-gui-truc-tuyen": {
    "encoding": "utf-8",
-   "file": "010-www-vietcombank-com-vn-vi-VN-KHCN-SPDV-Dau-tu-Chung-chi-tien.html.gz",
+   "file": "009-www-vietcombank-com-vn-vi-VN-KHCN-SPDV-Dau-tu-Chung-chi-tien.html.gz",
    "headers": {
     "content-type": "text/html; charset=utf-8"
    },
@@ -359,7 +373,7 @@
   },
   "GET https://www.vpbank.com.vn/-/media/vpbank-latest/tai-lieu-bieu-mau/lai-suat-huy-dong/khcn/2026/2.-20261126-Phu-luc-BLS-niem-yet.pdf": {
    "encoding": null,
-   "file": "024-www-vpbank-com-vn-media-vpbank-latest-tai-lieu-bieu-mau-lai-.pdf.gz",
+   "file": "026-www-vpbank-com-vn-media-vpbank-latest-tai-lieu-bieu-mau-lai-.pdf.gz",
    "headers": {
     "content-type": "application/pdf",
     "last-modified": "Wed, 25 Nov 2026 12:12:39 GMT"
