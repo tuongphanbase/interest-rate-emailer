@@ -444,9 +444,9 @@ COMMERCIAL_BANK_SOURCES = [
     ("Sacombank", "https://www.sacombank.com.vn/content/dam/sacombank/files/cong-cu/lai-suat/tien-gui/khcn/SACOMBANK_LAISUATNIEMYETTAIQUAY_KHCN_VIE.pdf"),
     ("ACB", "https://acb.com.vn/lai-suat-tien-gui"),
     ("HDBank", "https://hdbank.com.vn/vi/personal/cong-cu/interest-rate"),
-    ("TPBank", "https://tpb.vn/cn-tiet-kiem-tiet-kiem-thuong-linh-lai-dinh-ky"),
-    ("MB Bank", "https://www.mbbank.com.vn/Fee"),
-    ("VPBank", "https://www.vpbank.com.vn/ca-nhan/tiet-kiem"),
+    ("TPBank", "https://tpb.vn/cong-cu-tinh-toan/lai-suat"),
+    ("MB Bank", "https://www.mbbank.com.vn/ho-tro/bieu-lai-suat?tab=lai-suat-huy-dong"),
+    ("VPBank", "https://www.vpbank.com.vn/tai-lieu-bieu-mau"),
 ]
 
 
@@ -483,7 +483,7 @@ def normalize_rate(rate):
 
 
 def render_js_page(url, wait_selector=None, goto_timeout_ms=35000, selector_timeout_ms=40000,
-                    settle_ms=3000, attempts=3):
+                    settle_ms=3000, attempts=3, click_selector=None, after_click_selector=None):
     """Loads a page with a headless Chromium browser and returns the fully
     rendered HTML, for official bank pages whose content is populated by
     client-side JS. Uses "domcontentloaded" rather than "networkidle"/"load"
@@ -513,6 +513,11 @@ def render_js_page(url, wait_selector=None, goto_timeout_ms=35000, selector_time
     documented Playwright feature for exactly this purpose, not a hacky
     workaround - falls back to the bundled Chromium if the "chrome"
     channel isn't installed in the current environment.
+
+    click_selector, when given, is clicked once after wait_selector shows
+    (MB Bank keeps its rate table behind a "Xem trước" / preview button),
+    unless after_click_selector is already on the page; then the page
+    waits for after_click_selector.
     """
     from playwright.sync_api import sync_playwright
 
@@ -535,6 +540,11 @@ def render_js_page(url, wait_selector=None, goto_timeout_ms=35000, selector_time
                     page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
                     if wait_selector:
                         page.wait_for_selector(wait_selector, timeout=selector_timeout_ms)
+                    if click_selector and not (
+                            after_click_selector and page.query_selector(after_click_selector)):
+                        page.click(click_selector, timeout=selector_timeout_ms)
+                    if after_click_selector:
+                        page.wait_for_selector(after_click_selector, timeout=selector_timeout_ms)
                     page.wait_for_timeout(settle_ms)
                     return page.content()
                 finally:
@@ -1001,6 +1011,43 @@ def fetch_acb_official_rates():
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
+class SourceBlockedError(RuntimeError):
+    """A bank's site answered with its own "blocked" page instead of the
+    document. The bot leaves it at that (no way around the block is tried)
+    and uses 24hmoney.vn for that bank."""
+
+
+def pdf_text_from_response(resp, bank):
+    """Text of a downloaded rate-sheet PDF. A bank's firewall can answer
+    with a JSON or HTML "blocked" page (HDBank's says "Blocked by HDBank
+    Security" with HTTP 200), which pypdf only reports as "Stream has ended
+    unexpectedly"; this names the real cause instead."""
+    import io
+    from pypdf import PdfReader
+
+    body = resp.content or b""
+    if not body.lstrip()[:5].startswith(b"%PDF"):
+        sample = re.sub(r"\s+", " ", body[:400].decode("utf-8", "replace")).strip()
+        if re.search(r"block|chặn|captcha|access denied|forbidden", sample, re.I):
+            raise SourceBlockedError(
+                f"{bank} site blocked the rate-sheet download (HTTP {resp.status_code}: {sample[:160]!r})")
+        raise RuntimeError(
+            f"{bank} rate sheet is not a PDF (HTTP {resp.status_code}, "
+            f"{resp.headers.get('content-type', '?')}): {sample[:160]!r}")
+    reader = PdfReader(io.BytesIO(body))
+    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    return re.sub(r"[ \t]+", " ", text)
+
+
+def _vn_date(text, pattern):
+    """'21-10-2026' / '26/11/2026' after pattern -> '2026-10-21', or None."""
+    match = re.search(pattern + r"\s*(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", text or "", re.I)
+    if not match:
+        return None
+    day, month, year = (int(g) for g in match.groups())
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
 def fetch_hdbank_official_rates():
     """HDBank's own official rate-sheet PDF, for every term listed in both
     the counter and online sections.
@@ -1014,9 +1061,7 @@ def fetch_hdbank_official_rates():
     the same robust "first percentage after the term label" extraction
     rather than assuming a fixed column position.
     """
-    import io
     from urllib.parse import urljoin
-    from pypdf import PdfReader
 
     hub_url = "https://hdbank.com.vn/vi/personal/cong-cu/interest-rate"
     rendered_html = render_js_page(hub_url, wait_selector="a[href*='.pdf']")
@@ -1039,9 +1084,7 @@ def fetch_hdbank_official_rates():
 
     pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=20)
     pdf_resp.raise_for_status()
-    reader = PdfReader(io.BytesIO(pdf_resp.content))
-    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    pdf_text = re.sub(r"[ \t]+", " ", pdf_text)
+    pdf_text = pdf_text_from_response(pdf_resp, "HDBank")
 
     def extract_section_terms(section_pattern):
         section_match = re.search(section_pattern, pdf_text, re.I | re.S)
@@ -1073,77 +1116,60 @@ def fetch_hdbank_official_rates():
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
+TPBANK_RATES_URL = "https://tpb.vn/cong-cu-tinh-toan/lai-suat"
+
+
+def _cell_rate(text):
+    """'4.75' / '4,75%' -> '4.75%'; an empty or non-numeric cell -> '-'."""
+    text = (text or "").strip()
+    return normalize_rate(text) if PLAIN_RATE_PATTERN.fullmatch(text) else "-"
+
+
+def _month_term(label):
+    """'01 tháng' / '1 THÁNG' -> '1 tháng'; anything else (weeks, KKH) -> None."""
+    match = re.fullmatch(r"0*(\d+)\s*tháng", term_key(label), re.I)
+    return f"{int(match.group(1))} tháng" if match else None
+
+
+def parse_tpbank_rate_table(soup):
+    """TPBank's "Lãi suất" page (tpb.vn/cong-cu-tinh-toan/lai-suat) shows
+    the personal deposit table with columns KÌ HẠN | TIẾT KIỆM TRƯỜNG AN LỘC
+    | TIẾT KIỆM ĐIỆN TỬ | TIẾT KIỆM TÍNH LÃI CUỐI KỲ. Counter = the plain
+    end-of-term savings column, online = TIẾT KIỆM ĐIỆN TỬ. A term a
+    product doesn't offer is a blank cell, shown as "-"."""
+    for table in soup.find_all("table"):
+        rows = [[c.get_text(" ", strip=True) for c in r.find_all(["th", "td"])] for r in table.find_all("tr")]
+        header = next((r for r in rows if any("điện tử" in c.casefold() for c in r)), None)
+        if not header:
+            continue
+        online_i = next(i for i, c in enumerate(header) if "điện tử" in c.casefold())
+        counter_i = next((i for i, c in enumerate(header) if "cuối kỳ" in c.casefold()), None)
+        terms = []
+        for row in rows:
+            if len(row) != len(header) or row is header:
+                continue
+            term = _month_term(row[0])
+            if not term:
+                continue
+            counter = _cell_rate(row[counter_i]) if counter_i is not None else "-"
+            terms.append({"term": term, "counter": counter, "online": _cell_rate(row[online_i])})
+        if terms:
+            return terms
+    return []
+
+
 def fetch_tpbank_official_rates():
-    """TPBank's own official rate-sheet PDF, for every term listed in both
-    the "TIẾT KIỆM TẠI QUẦY" (at counter) and "TIẾT KIỆM KÊNH NGÂN HÀNG SỐ"
-    (digital banking channel = online) sections.
-
-    Like Techcombank's and HDBank's PDFs, TPBank's is hosted at a
-    content-ID-based URL that changes with each update (confirmed: two
-    different observed URLs at different dates), so the current link is
-    discovered from a product page each run rather than hardcoded.
+    """TPBank's own rate page. The table is loaded into the page by the
+    site's own script, so the page is rendered in the headless browser.
+    (The bot used to look for a rate-sheet PDF on a product page, but the
+    only "lãi suất" link there is this page, which it then read as a PDF.)
     """
-    import io
-    from urllib.parse import urljoin
-    from pypdf import PdfReader
-
-    hub_url = "https://tpb.vn/cn-tiet-kiem-tiet-kiem-thuong-linh-lai-dinh-ky"
-    rendered_html = render_js_page(hub_url, wait_selector="a[href*='.pdf']")
+    rendered_html = render_js_page(TPBANK_RATES_URL, wait_selector="table:has-text('điện tử')")
     soup = BeautifulSoup(rendered_html, "html.parser")
-
-    # Try the filename pattern first, then fall back to matching by the
-    # link's visible text (catches "lãi suất" even if the filename doesn't
-    # literally contain "BieuLaiSuat") before ever falling back to "any
-    # PDF" - a previous run grabbed a fee schedule PDF this way, since
-    # nothing there confirms it's actually the rate document.
-    pdf_link = soup.find("a", href=re.compile(r"(?:bieu.{0,3}lai.{0,3}suat|lai.{0,3}suat)", re.I))
-    if not pdf_link:
-        for a in soup.find_all("a", href=re.compile(r"\.pdf", re.I)):
-            link_text = a.get_text(strip=True).lower()
-            if "lãi suất" in link_text or "lai suat" in link_text:
-                pdf_link = a
-                break
-    if not pdf_link:
-        pdf_link = soup.find("a", href=re.compile(r"\.pdf", re.I))
-    if not pdf_link:
+    terms = parse_tpbank_rate_table(soup)
+    if not terms:
         raise RuntimeError(
-            f"Rate-sheet PDF link not found on hub page. Page text sample: {diagnostic_snippet(soup, r'pdf')!r}"
-        )
-    pdf_url = urljoin(hub_url, pdf_link["href"])
-
-    pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=20)
-    pdf_resp.raise_for_status()
-    reader = PdfReader(io.BytesIO(pdf_resp.content))
-    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    pdf_text = re.sub(r"[ \t]+", " ", pdf_text)
-
-    def extract_section_terms(section_pattern):
-        section_match = re.search(section_pattern, pdf_text, re.I | re.S)
-        if not section_match:
-            return {}
-        section = section_match.group(0)
-        rows = {}
-        for term_match in re.finditer(
-            r"((?:Không kỳ hạn|Dưới \d+|Từ \d+ đến dưới \d+|\d+)\s*tháng)\s*\n?\s*(\d+\.\d+)%",
-            section,
-        ):
-            term_label, rate = term_match.group(1).strip(), term_match.group(2)
-            rows.setdefault(term_label, f"{rate}%")
-        return rows
-
-    counter_rates = extract_section_terms(r"TIẾT KIỆM TẠI QUẦY.*?(?=TIẾT KIỆM KÊNH NGÂN HÀNG SỐ|$)")
-    online_rates = extract_section_terms(r"TIẾT KIỆM KÊNH NGÂN HÀNG SỐ.*?(?=LÃI SUẤT CÁC LOẠI NGOẠI TỆ|$)")
-    if not counter_rates and not online_rates:
-        raise RuntimeError(f"No term rows parsed from PDF {pdf_url}. Text sample: {pdf_text[:300]!r}")
-
-    term_order = list(counter_rates.keys())
-    for t in online_rates:
-        if t not in term_order:
-            term_order.append(t)
-    terms = [
-        {"term": t, "counter": counter_rates.get(t, "-"), "online": online_rates.get(t, "-")}
-        for t in term_order
-    ]
+            f"No TPBank rate table found. Page text sample: {diagnostic_snippet(soup, r'(?i)kì hạn')!r}")
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
@@ -1203,88 +1229,140 @@ def _fetch_generic_official_table(url):
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
+MB_RATES_URL = "https://www.mbbank.com.vn/ho-tro/bieu-lai-suat?tab=lai-suat-huy-dong"
+
+
+def parse_mb_rate_table(soup):
+    """MB Bank's deposit rate sheet ("Lãi suất huy động MB"): the first
+    table under "Lãi suất tiết kiệm khách hàng cá nhân bằng đồng Việt Nam",
+    columns Kỳ hạn | under 1 billion VND: paid at end, upfront, monthly |
+    over 1 billion: the same three. The sheet has no separate online rate,
+    so counter = under 1 billion, interest paid at end of term, and online
+    is "-". Only month terms are kept (not KKH or weeks). The page then
+    repeats the table for central and southern branches and for foreign
+    currencies; only the first VND table is read."""
+    for table in soup.find_all("table"):
+        rows = [[c.get_text(" ", strip=True) for c in r.find_all(["th", "td"])] for r in table.find_all("tr")]
+        head = " ".join(" ".join(r) for r in rows[:2]).casefold()
+        if "kỳ hạn" not in head or "dưới 1 tỷ" not in head:
+            continue
+        terms = []
+        for row in rows:
+            term = _month_term(row[0]) if row else None
+            if term and len(row) >= 2:
+                terms.append({"term": term, "counter": _cell_rate(row[1]), "online": "-"})
+        if terms:
+            return terms
+    return []
+
+
 def fetch_mb_official_rates():
-    """MB Bank's own official rate table - lowest confidence of any
-    fetcher in this file. During development, MB Bank's page turned out
-    to be almost entirely unrendered template placeholders even in its
-    navigation menu (not just the rate table), a step beyond what
-    VietinBank or ACB showed. No dedicated PDF or simpler alternative page
-    could be found either. Kept as a real attempt rather than skipped
-    outright via the shared _fetch_generic_official_table helper (see its
-    docstring for the table-vs-text-pattern fix), but genuinely still
-    likely to report "unavailable" - that's an honest outcome given what's
-    known about this page, not a bug.
-    """
-    return _fetch_generic_official_table("https://www.mbbank.com.vn/Fee")
+    """MB Bank's own deposit rate sheet. The page lists the current sheet
+    as a card; its table shows after the card's "Xem trước" (preview)
+    button is pressed, so the headless browser presses it."""
+    rendered_html = render_js_page(
+        MB_RATES_URL,
+        wait_selector="text=Xem trước",
+        click_selector="text=Xem trước",
+        after_click_selector="table:has-text('dưới 1 tỷ')",
+    )
+    soup = BeautifulSoup(rendered_html, "html.parser")
+    terms = parse_mb_rate_table(soup)
+    if not terms:
+        raise RuntimeError(
+            f"No MB Bank rate table found. Page text sample: {diagnostic_snippet(soup, r'(?i)kỳ hạn')!r}")
+    as_of = _vn_date(soup.get_text(" ", strip=True), r"hiệu lực từ ngày") or now_vn().strftime("%Y-%m-%d")
+    return {"as_of": as_of, "terms": terms}
+
+
+VPBANK_DOCS_URL = (
+    "https://www.vpbank.com.vn/tai-lieu-bieu-mau?path=%2Ftai-lieu-bieu-mau%2Flai-suat-huy-dong"
+    "%2Fkhach-hang-ca-nhan%2F{year}&category=%2Ftai-lieu-bieu-mau%2Flai-suat-huy-dong"
+)
+
+
+def pick_vpbank_rate_sheet(soup, base_url):
+    """The newest personal deposit rate sheet linked on VPBank's documents
+    page (category "Lãi suất huy động", "Khách hàng cá nhân"): links under
+    /lai-suat-huy-dong/khcn/ ending in .pdf, newest by the "từ ngày
+    DD/MM/YYYY" date in the link text, else the first one."""
+    from urllib.parse import urljoin
+
+    best = None
+    for a in soup.find_all("a", href=re.compile(r"lai-suat-huy-dong/khcn/.*\.pdf", re.I)):
+        date = _vn_date(a.get_text(" ", strip=True), r"ngày") or ""
+        if best is None or date > best[0]:
+            best = (date, urljoin(base_url, a["href"]))
+    return best[1] if best else None
+
+
+def _numbers_after(text, label_pattern):
+    """The run of decimal numbers right after the first match of
+    label_pattern, e.g. the rates on the '< 1 tỷ' row."""
+    match = re.search(label_pattern, text)
+    if not match:
+        return []
+    return re.findall(r"\d+[.,]\d+", re.match(r"[\s\d.,]*", text[match.end():]).group(0))
+
+
+def parse_vpbank_rate_sheet(pdf_text):
+    """VPBank's "Biểu lãi suất huy động vốn bằng VND dành cho khách hàng cá
+    nhân" PDF. Section 1 (tiết kiệm thường, interest paid at end of term)
+    has a "Tại quầy" table and a "Kênh Online" table; each has the terms
+    as columns (1-3 tuần, 1T, 2T ... 36T) and one row per deposit size.
+    The smallest size row ("< 1 tỷ") is read; the 1-3 week rate is a cell
+    spanning every row, so it may or may not appear on that row's line."""
+    section = re.search(r"lĩnh lãi cuối kỳ(.*?)(?:\n\s*2\s*\.|trả lãi trước|$)", pdf_text, re.I | re.S)
+    section = section.group(1) if section else pdf_text
+    online_at = re.search(r"Kênh\s*Online", section, re.I)
+    parts = {"counter": section[:online_at.start()] if online_at else section,
+             "online": section[online_at.end():] if online_at else ""}
+    rates = {}
+    months = None
+    for channel, part in parts.items():
+        part_months = [int(m) for m in re.findall(r"(?<![\d.,])(\d{1,2})\s*T\b", part)]
+        if part_months:
+            months = part_months
+        if not months:
+            continue
+        values = _numbers_after(part, r"<\s*1\s*tỷ")
+        if len(values) == len(months) + 1:
+            values = values[1:]  # the 1-3 week rate came first on this line
+        if len(values) != len(months):
+            continue
+        rates[channel] = dict(zip(months, (normalize_rate(v) for v in values)))
+    if not rates:
+        raise RuntimeError(f"No '< 1 tỷ' rate row read. Text sample: {section[:300]!r}")
+    all_months = sorted(set().union(*(r.keys() for r in rates.values())))
+    return [{"term": f"{m} tháng",
+             "counter": rates.get("counter", {}).get(m, "-"),
+             "online": rates.get("online", {}).get(m, "-")} for m in all_months]
 
 
 def fetch_vpbank_official_rates():
-    """VPBank's own official rate-sheet PDF, for every term listed.
-
-    Found via research (not confirmed by direct inspection the way
-    Sacombank's PDF was): VPBank publishes a dated PDF under
-    /tai-lieu-bieu-mau/lai-suat-huy-dong/khcn/ (e.g.
-    "20221122-bieu-lai-suat-niem-yet.pdf" - old example, filename date
-    changes with updates), discoverable from their documents hub page.
-
-    VPBank's PDF is structured differently from every other bank here:
-    sections are split by interest payment method ("trả lãi trước" - paid
-    upfront vs "lĩnh lãi định kỳ" - paid periodically) rather than by
-    counter vs online, with both channels appearing together inside each
-    section. Lower confidence than the other PDF-based fetchers as a
-    result - the exact column layout wasn't confirmed by direct
-    inspection, so this makes a best-effort attempt at the periodic-payment
-    section (the more commonly-compared type) and takes the first two
-    distinct rate figures per term as a counter/online approximation
-    rather than asserting a precise column mapping it can't verify.
-    """
-    import io
-    from urllib.parse import urljoin
-    from pypdf import PdfReader
-
-    hub_url = "https://www.vpbank.com.vn/tai-lieu-bieu-mau"
-    rendered_html = render_js_page(hub_url, wait_selector="a[href*='.pdf']")
-    soup = BeautifulSoup(rendered_html, "html.parser")
-
-    pdf_link = soup.find("a", href=re.compile(r"lai-suat-huy-dong/khcn.*bieu-lai-suat-niem-yet.*\.pdf", re.I))
-    if not pdf_link:
-        pdf_link = soup.find("a", href=re.compile(r"bieu-lai-suat-niem-yet.*\.pdf", re.I))
-    if not pdf_link:
-        raise RuntimeError(
-            f"Rate-sheet PDF link not found on documents hub page. Page text sample: {diagnostic_snippet(soup, r'pdf')!r}"
-        )
-    pdf_url = urljoin(hub_url, pdf_link["href"])
-
-    pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=20)
+    """VPBank's own personal deposit rate sheet (PDF), found on its
+    documents page under "Lãi suất huy động" for this year (or last year,
+    early in January before a new sheet is out)."""
+    year = now_vn().year
+    pdf_url = None
+    for y in (year, year - 1):
+        url = VPBANK_DOCS_URL.format(year=y)
+        try:
+            rendered_html = render_js_page(url, wait_selector="a[href*='lai-suat-huy-dong/khcn']")
+        except Exception:  # noqa: BLE001 - no sheet listed for this year
+            continue
+        soup = BeautifulSoup(rendered_html, "html.parser")
+        pdf_url = pick_vpbank_rate_sheet(soup, url)
+        if pdf_url:
+            break
+    if not pdf_url:
+        raise RuntimeError("No personal deposit rate sheet linked on VPBank's documents page")
+    pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=30)
     pdf_resp.raise_for_status()
-    reader = PdfReader(io.BytesIO(pdf_resp.content))
-    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    pdf_text = re.sub(r"[ \t]+", " ", pdf_text)
-
-    section_match = re.search(
-        r"lĩnh lãi định kỳ.*?(?=BIỂU LÃI SUẤT HUY ĐỘNG VỐN BẰNG USD|$)", pdf_text, re.I | re.S
-    )
-    section = section_match.group(0) if section_match else pdf_text
-
-    terms = []
-    for term_match in re.finditer(
-        r"((?:Dưới \d+|Từ \d+ đến dưới \d+|\d+)\s*tháng)\s*\n?((?:\s*\d+\.\d+%){2,})",
-        section,
-    ):
-        term_label = term_match.group(1).strip()
-        values = re.findall(r"\d+\.\d+", term_match.group(2))
-        if len(values) < 2:
-            continue
-        counter, online = f"{values[0]}%", f"{values[1]}%"
-        if counter == "0.00%" and online == "0.00%":
-            continue
-        terms.append({"term": term_label, "counter": counter, "online": online})
-
-    if not terms:
-        raise RuntimeError(
-            f"No term rows parsed from PDF {pdf_url}. Text sample: {section[:300]!r}"
-        )
-    return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
+    pdf_text = pdf_text_from_response(pdf_resp, "VPBank")
+    terms = parse_vpbank_rate_sheet(pdf_text)
+    as_of = _vn_date(pdf_text, r"từ ngày") or now_vn().strftime("%Y-%m-%d")
+    return {"as_of": as_of, "terms": terms}
 
 
 # 24hmoney.vn page for each bank, used only when the bank's own page or
