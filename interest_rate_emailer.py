@@ -1384,6 +1384,120 @@ def parse_vpbank_rate_sheet(pdf_text):
              "online": rates.get("online", {}).get(m, "-")} for m in all_months]
 
 
+# VPBank's sheet lists these terms (months) as its columns. Used only to
+# fill in header cells that OCR misreads ("77" for 7T, "TIT" for 11T), and
+# only when every header it did read agrees with this list.
+VPBANK_SHEET_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 18, 24, 36]
+VPBANK_OCR_MAX_GAP = 1.5  # percentage points from 24hmoney.vn before the OCR read is distrusted
+
+
+def ocr_pdf_first_page(pdf_bytes, dpi=300):
+    """Tesseract's word list (TSV) for the first page of a PDF, rendered
+    with pdftoppm. Needs the tesseract-ocr and poppler-utils packages
+    (installed by the workflows)."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    for tool in ("pdftoppm", "tesseract"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"OCR not available: {tool} is not installed")
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_path = os.path.join(tmp, "sheet.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(pdf_bytes)
+        subprocess.run(["pdftoppm", "-r", str(dpi), "-f", "1", "-l", "1", "-png", pdf_path,
+                        os.path.join(tmp, "page")], check=True, capture_output=True, timeout=120)
+        images = sorted(n for n in os.listdir(tmp) if n.startswith("page") and n.endswith(".png"))
+        if not images:
+            raise RuntimeError("pdftoppm made no page image")
+        done = subprocess.run(["tesseract", os.path.join(tmp, images[0]), "stdout", "--psm", "11",
+                               "-l", "eng", "tsv"], check=True, capture_output=True, timeout=180)
+        return done.stdout.decode("utf-8", "replace")
+
+
+def _ocr_words(tsv_text):
+    """Tesseract TSV -> [{text, x (centre), y (centre)}] for non-empty words."""
+    words = []
+    lines = tsv_text.splitlines()
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) < 12 or not cols[11].strip():
+            continue
+        left, top, width, height = (int(float(c)) for c in cols[6:10])
+        words.append({"text": cols[11].strip(), "x": left + width / 2, "y": top + height / 2})
+    return words
+
+
+def parse_vpbank_ocr(tsv_text):
+    """Section 1 of VPBank's sheet (interest paid at end of term) as read by
+    OCR: the first '< 1 tỷ' row is the "Tại quầy" (counter) table, the
+    second the "Kênh Online" table. Each row's rates are matched to the
+    term headers above them by column position. Raises if the layout
+    isn't what's expected, so the bot falls back to 24hmoney.vn."""
+    words = _ocr_words(tsv_text)
+    rate_re = re.compile(r"^\d{1,2}[.,]\d{2}$")
+    row_labels = [w for w in words if re.match(r"^<\s*1\s*t", w["text"], re.I)]
+    row_labels.sort(key=lambda w: w["y"])
+    if len(row_labels) < 2:
+        raise RuntimeError(f"OCR found {len(row_labels)} '< 1 tỷ' row(s), expected 2")
+    counter_row, online_row = row_labels[0], row_labels[1]
+    if not any(re.match(r"^online$", w["text"], re.I) and counter_row["y"] < w["y"] < online_row["y"]
+               for w in words):
+        raise RuntimeError("OCR did not find 'Kênh Online' between the two '< 1 tỷ' rows")
+
+    def read_row(label):
+        cells = sorted((w for w in words if abs(w["y"] - label["y"]) < 25 and w["x"] > label["x"]
+                        and rate_re.match(w["text"])), key=lambda w: w["x"])
+        headers = sorted((w for w in words if label["y"] - 260 < w["y"] < label["y"] - 60
+                          and any(abs(w["x"] - c["x"]) < 45 for c in cells)), key=lambda w: w["x"])
+        if len(headers) != len(cells) or len(cells) < 10:
+            raise RuntimeError(f"OCR read {len(cells)} rates and {len(headers)} term headers on one row")
+        parsed = [int(m.group(1)) if (m := re.fullmatch(r"(\d{1,2})T", h["text"])) else None
+                  for h in headers]
+        if all(parsed) and parsed == sorted(set(parsed)):
+            months = parsed
+        elif (len(parsed) == len(VPBANK_SHEET_MONTHS)
+              and sum(p is not None for p in parsed) >= len(parsed) // 2
+              and all(p is None or p == m for p, m in zip(parsed, VPBANK_SHEET_MONTHS))):
+            months = VPBANK_SHEET_MONTHS
+        else:
+            raise RuntimeError(f"OCR term headers don't match VPBank's terms: {[h['text'] for h in headers]}")
+        rates = {}
+        for month, cell in zip(months, cells):
+            value = float(cell["text"].replace(",", "."))
+            if not 0.1 <= value <= 15:
+                raise RuntimeError(f"OCR read an unlikely rate {cell['text']} for {month} months")
+            rates[month] = normalize_rate(cell["text"])
+        return rates
+
+    counter, online = read_row(counter_row), read_row(online_row)
+    months = sorted(set(counter) | set(online))
+    return [{"term": f"{m} tháng", "counter": counter.get(m, "-"), "online": online.get(m, "-")}
+            for m in months]
+
+
+def check_against_24hmoney(terms, reference_terms, max_gap=VPBANK_OCR_MAX_GAP):
+    """Distrust an OCR read when a term both sources list differs from
+    24hmoney.vn by more than max_gap points (a misread digit, e.g. 6.30 read
+    as 8.30). Rates that moved a little since 24hmoney last updated pass."""
+    reference = {term_months(t["term"]): t for t in reference_terms}
+    compared = 0
+    for t in terms:
+        ref = reference.get(term_months(t["term"]))
+        if not ref:
+            continue
+        for key in ("counter", "online"):
+            ours, theirs = rate_number(t[key]), rate_number(ref.get(key))
+            if ours is None or theirs is None:
+                continue
+            compared += 1
+            if abs(ours - theirs) > max_gap:
+                raise RuntimeError(
+                    f"OCR read {t[key]} for {t['term']} ({key}) but 24hmoney.vn has {ref.get(key)}")
+    return compared
+
+
 def fetch_vpbank_official_rates():
     """VPBank's own personal deposit rate sheet (PDF), found on its
     documents page under "Lãi suất huy động" for this year (or last year,
@@ -1405,7 +1519,24 @@ def fetch_vpbank_official_rates():
     pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=30)
     pdf_resp.raise_for_status()
     pdf_text = pdf_text_from_response(pdf_resp, "VPBank")
-    terms = parse_vpbank_rate_sheet(pdf_text)
+    try:
+        terms = parse_vpbank_rate_sheet(pdf_text)
+    except RuntimeError as text_error:
+        if "pictures" not in str(text_error):
+            raise
+        # The sheet's tables are drawn as pictures: read them with OCR,
+        # then check the numbers against 24hmoney.vn before trusting them.
+        tsv = ocr_pdf_first_page(pdf_resp.content)
+        terms = parse_vpbank_ocr(tsv)
+        try:
+            reference = fetch_bank_all_rates("vpbank")["terms"]
+        except Exception as e:  # noqa: BLE001 - the OCR read stands on its own checks then
+            print(f"VPBank OCR: 24hmoney.vn not available for the cross-check ({e})")
+            reference = []
+        check_against_24hmoney(terms, reference)
+        ocr_text = " ".join(w["text"] for w in _ocr_words(tsv))
+        as_of = _vn_date(ocr_text, r"ng[aà]y") or now_vn().strftime("%Y-%m-%d")
+        return {"as_of": f"{as_of} (read by OCR from VPBank's PDF)", "terms": terms}
     as_of = _vn_date(pdf_text, r"từ ngày") or now_vn().strftime("%Y-%m-%d")
     return {"as_of": as_of, "terms": terms}
 

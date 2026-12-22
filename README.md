@@ -85,6 +85,21 @@ source fails (the email's "as of" line then says "via 24hmoney.vn"). ACB is
 read from its Vietnamese page, `acb.com.vn/lai-suat-tien-gui`, because the
 English page stopped showing a rate table.
 
+*Update (22 Dec 2026):* MB Bank is read from its "Biểu lãi suất" page (the
+current sheet's first VND table, under 1 billion VND, interest at end of
+term; MB publishes no separate online rate, so that column shows "-").
+TPBank is read from the table on `tpb.vn/cong-cu-tinh-toan/lai-suat`
+(counter = "Tiết kiệm tính lãi cuối kỳ", online = "Tiết kiệm điện tử").
+VPBank's newest personal rate sheet is found on its documents page; the
+current sheet draws its tables as pictures, so the bot reads it with OCR
+(Tesseract, installed by the workflows: `tesseract-ocr` and
+`poppler-utils`), takes the "< 1 tỷ" row of the counter and online tables,
+and only trusts the result when the layout matches and no term is more
+than 1.5 points from 24hmoney.vn; otherwise it uses 24hmoney.vn and says
+why. HDBank's PDF host answers GitHub's runners with "Blocked by HDBank
+Security", so HDBank comes from 24hmoney.vn; the bot doesn't try to get
+round the block.
+
 Each bank's page has two tables: "tại Quầy" (at the counter — the
 standard, walk-in rate) and "Trực tuyến" (online, usually noticeably
 higher — that gap is each bank's incentive to get you using the app

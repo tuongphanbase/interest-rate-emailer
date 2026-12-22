@@ -166,6 +166,66 @@ class VpbankSheet(unittest.TestCase):
         self.assertIn("pictures", str(ctx.exception))
 
 
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+OCR_EXPECTED = {
+    "1 tháng": ("4.45%", "4.65%"), "6 tháng": ("6.30%", "6.50%"), "12 tháng": ("6.40%", "6.60%"),
+    "15 tháng": ("6.40%", "7.10%"), "24 tháng": ("6.40%", "6.60%"), "36 tháng": ("5.30%", "5.50%"),
+}
+
+
+def saved_vpbank_pdf():
+    """VPBank's 26/11/2026 sheet as Check sources saved it, or None."""
+    import gzip
+    import json
+    folder = os.path.join(FIXTURES, "sources")
+    with open(os.path.join(folder, "manifest.json")) as f:
+        responses = json.load(f)["responses"]
+    for key, entry in responses.items():
+        if "vpbank" in key and key.endswith(".pdf"):
+            with gzip.open(os.path.join(folder, entry["file"])) as f:
+                return f.read()
+    return None
+
+
+class VpbankOcr(unittest.TestCase):
+    """The 26/11/2026 sheet draws its tables as pictures. Numbers checked
+    by eye against the sheet."""
+
+    def check(self, terms):
+        self.assertEqual(len(terms), 17)
+        by_term = {t["term"]: (t["counter"], t["online"]) for t in terms}
+        for term, rates in OCR_EXPECTED.items():
+            self.assertEqual(by_term[term], rates, term)
+
+    def test_saved_ocr_words(self):
+        import gzip
+        with gzip.open(os.path.join(FIXTURES, "vpbank_sheet_20261126_ocr.tsv.gz"), "rt") as f:
+            self.check(emailer.parse_vpbank_ocr(f.read()))
+
+    @unittest.skipUnless(__import__("shutil").which("tesseract") and __import__("shutil").which("pdftoppm"),
+                         "tesseract-ocr / poppler-utils not installed")
+    def test_saved_pdf_end_to_end(self):
+        pdf = saved_vpbank_pdf()
+        if pdf is None:
+            self.skipTest("no saved VPBank sheet")
+        self.check(emailer.parse_vpbank_ocr(emailer.ocr_pdf_first_page(pdf)))
+
+    def test_wrong_layout_raises(self):
+        with self.assertRaises(RuntimeError):
+            emailer.parse_vpbank_ocr("level\tpage_num\n")
+
+    def test_misread_digit_is_caught_by_24hmoney(self):
+        ours = [{"term": "6 tháng", "counter": "8.30%", "online": "6.50%"}]
+        ref = [{"term": "6 Tháng", "counter": "6.20%", "online": "6.20%"}]
+        with self.assertRaises(RuntimeError):
+            emailer.check_against_24hmoney(ours, ref)
+
+    def test_small_difference_passes(self):
+        ours = [{"term": "12 tháng", "counter": "6.40%", "online": "6.60%"}]
+        ref = [{"term": "12 Tháng", "counter": "6.20%", "online": "6.20%"}, {"term": "9 Tháng", "counter": "-"}]
+        self.assertEqual(emailer.check_against_24hmoney(ours, ref), 2)
+
+
 class BlockedDownload(unittest.TestCase):
     def test_hdbank_block_page_is_named(self):
         body = (b'{\n  "error": "SEC-LIVE-CF-403",\n  "httpstatus": "403",\n'
