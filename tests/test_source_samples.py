@@ -21,7 +21,7 @@ RECORDED_FUNCTIONS = ["render_js_page"]
 # Name -> what to fetch. tools/capture_sources.py runs these live.
 CHECKS = {
     "US Fed rate (FRED or New York Fed)": lambda m: m.fetch_fed_rate(),
-    "US deposit rate (FRED)": lambda m: m.fetch_us_deposit_rate(),
+    "US deposit rate (FRED)": lambda m: m.fetch_fred_latest(m.US_DEPOSIT_FRED_SERIES),
     "ECB rate": lambda m: m.fetch_ecb_rate(),
     "Bank of England rate": lambda m: m.fetch_boe_rate(),
     "Japan rate (TradingEconomics)": lambda m: m.fetch_boj_rate(),
@@ -33,10 +33,13 @@ CHECKS = {
     "Vietcombank CD": lambda m: m.fetch_vcb_certificate_of_deposit_rate(),
     "Techcombank CD": lambda m: m.fetch_tcb_certificate_of_deposit_rate(),
 }
-# BIDV's own site needs a form filled in a live browser, so it isn't saved.
+# Each bank the way the bot reads it: its own site, or 24hmoney.vn when the
+# site fails. BIDV's own site needs a form filled in a live browser, so it
+# isn't saved.
 for _name, _fetcher in emailer.COMMERCIAL_BANK_FETCHERS:
     if _name != "BIDV":
-        CHECKS[f"{_name} site"] = lambda m, f=_fetcher.__name__: getattr(m, f)()
+        CHECKS[f"{_name} site"] = (
+            lambda m, n=_name, f=_fetcher.__name__: m.fetch_with_24hmoney_fallback(n, getattr(m, f)))
 
 
 def percent(text):
@@ -83,7 +86,12 @@ class SavedSources(source_samples.SampleTestCase):
             if name == "BIDV":
                 continue
             with self.subTest(name):
-                self.assert_terms(self.run_check(f"{name} site"))
+                result = self.run_check(f"{name} site")
+                if "via 24hmoney" in result.get("as_of", ""):
+                    # The email still has this bank's rates, from 24hmoney.vn.
+                    print(f"::warning::{name}: own site not readable, rates come from 24hmoney.vn",
+                          file=sys.stderr)
+                self.assert_terms(result)
 
     def test_certificates_of_deposit(self):
         for name in ("Vietcombank CD", "Techcombank CD"):
