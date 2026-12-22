@@ -1158,18 +1158,53 @@ def parse_tpbank_rate_table(soup):
     return []
 
 
+def tpbank_table_url(page_html):
+    """The address TPBank's own rate page loads its personal-customer table
+    from: the page's script runs $('#tab-1').load("/wps/wcm/connect" + path
+    + "?source=library&srv=cmpnt&cmpntid=..."), with path set just above.
+    Reading that same public fragment needs no browser."""
+    path = re.search(r"var\s+path\s*=\s*'([^']+)'", page_html)
+    component = re.search(
+        r"cmpntid=([0-9a-fA-F-]{20,})[\"']\s*;\s*\$\(\s*['\"]#tab-1['\"]\s*\)\.load", page_html)
+    if not (path and component):
+        return None
+    return (f"https://tpb.vn/wps/wcm/connect{path.group(1)}"
+            f"?source=library&srv=cmpnt&cmpntid={component.group(1)}")
+
+
 def fetch_tpbank_official_rates():
-    """TPBank's own rate page. The table is loaded into the page by the
-    site's own script, so the page is rendered in the headless browser.
-    (The bot used to look for a rate-sheet PDF on a product page, but the
-    only "lãi suất" link there is this page, which it then read as a PDF.)
+    """TPBank's own rate page (tpb.vn/cong-cu-tinh-toan/lai-suat). Its
+    table is loaded by the page's script from a public fragment, which is
+    read directly; if the page's script changes, the page is rendered in
+    the headless browser instead. (The bot used to look for a rate-sheet
+    PDF on a product page, but the only "lãi suất" link there is this
+    page, which it then read as a PDF.)
     """
-    rendered_html = render_js_page(TPBANK_RATES_URL, wait_selector="table:has-text('điện tử')")
+    errors = []
+    try:
+        page = requests.get(TPBANK_RATES_URL, headers=HEADERS, timeout=20)
+        page.raise_for_status()
+        table_url = tpbank_table_url(fix_encoding(page).text)
+        if not table_url:
+            raise RuntimeError("table address not found in the page's script")
+        fragment = requests.get(table_url, headers={**HEADERS, "Referer": TPBANK_RATES_URL}, timeout=20)
+        fragment.raise_for_status()
+        terms = parse_tpbank_rate_table(BeautifulSoup(fix_encoding(fragment).text, "html.parser"))
+        if terms:
+            return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
+        errors.append("rate table fragment had no rate rows")
+    except Exception as e:  # noqa: BLE001
+        errors.append(str(e))
+    try:
+        rendered_html = render_js_page(TPBANK_RATES_URL, wait_selector="#tab-1 table")
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"TPBank rate table not read ({'; '.join(errors)}; browser: {e})") from e
     soup = BeautifulSoup(rendered_html, "html.parser")
     terms = parse_tpbank_rate_table(soup)
     if not terms:
         raise RuntimeError(
-            f"No TPBank rate table found. Page text sample: {diagnostic_snippet(soup, r'(?i)kì hạn')!r}")
+            f"No TPBank rate table found ({'; '.join(errors)}). "
+            f"Page text sample: {diagnostic_snippet(soup, r'(?i)kì hạn')!r}")
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
@@ -1332,6 +1367,10 @@ def parse_vpbank_rate_sheet(pdf_text):
             continue
         rates[channel] = dict(zip(months, (normalize_rate(v) for v in values)))
     if not rates:
+        if len(re.findall(r"\d+[.,]\d+", pdf_text)) < 10:
+            raise RuntimeError(
+                "VPBank's rate sheet has no readable numbers: the PDF draws its tables as "
+                "pictures, not text, so they can't be read without OCR")
         raise RuntimeError(f"No '< 1 tỷ' rate row read. Text sample: {section[:300]!r}")
     all_months = sorted(set().union(*(r.keys() for r in rates.values())))
     return [{"term": f"{m} tháng",

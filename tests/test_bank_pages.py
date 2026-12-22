@@ -99,6 +99,28 @@ class TpbankPage(unittest.TestCase):
         self.assertEqual(emailer.parse_tpbank_rate_table(soup("<p>Lãi suất</p>")), [])
 
 
+TPBANK_PAGE_SCRIPT = """
+<script>
+$('.tab-sidebar-menu li:eq(0)').addClass('current');
+var path='/tpbank_data/sa-website/ty-gia-lai-suat-cong-cu-tinh-toan/lai-xuat/danh-cho-khach-hang-ca-nhan';
+var fullPath = "/wps/wcm/connect"+path+"?source=library&srv=cmpnt&cmpntid=c3723702-cc5e-43bc-8123-867223571d0a";
+$('#tab-1').load(fullPath );
+</script>
+"""
+
+
+class TpbankTableAddress(unittest.TestCase):
+    def test_address_from_page_script(self):
+        self.assertEqual(
+            emailer.tpbank_table_url(TPBANK_PAGE_SCRIPT),
+            "https://tpb.vn/wps/wcm/connect/tpbank_data/sa-website/ty-gia-lai-suat-cong-cu-tinh-toan/"
+            "lai-xuat/danh-cho-khach-hang-ca-nhan?source=library&srv=cmpnt"
+            "&cmpntid=c3723702-cc5e-43bc-8123-867223571d0a")
+
+    def test_no_script_gives_none(self):
+        self.assertIsNone(emailer.tpbank_table_url("<html></html>"))
+
+
 class MbBankPage(unittest.TestCase):
     def test_reads_first_vnd_table_under_1_billion(self):
         terms = emailer.parse_mb_rate_table(soup(MB_HTML))
@@ -130,6 +152,12 @@ class VpbankSheet(unittest.TestCase):
     def test_unreadable_sheet_raises(self):
         with self.assertRaises(RuntimeError):
             emailer.parse_vpbank_rate_sheet("nothing here")
+
+    def test_sheet_drawn_as_pictures_is_named(self):
+        # The 26/11/2026 sheet: pypdf finds only bullet characters.
+        with self.assertRaises(RuntimeError) as ctx:
+            emailer.parse_vpbank_rate_sheet(" \n \n\uf0b7 \n\uf0b7 \n \n")
+        self.assertIn("pictures", str(ctx.exception))
 
 
 class BlockedDownload(unittest.TestCase):
