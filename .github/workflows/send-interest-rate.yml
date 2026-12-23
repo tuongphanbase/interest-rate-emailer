@@ -65,7 +65,9 @@ jobs:
       - name: Generate email
         env:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
-          SEND_ONLY_ON_CHANGE: "false"
+          # The morning summary email (emailer-dashboard) carries the rates; this bot
+          # only emails when a rate changed since the last run.
+          SEND_ONLY_ON_CHANGE: "true"
         run: python interest_rate_emailer.py generate
 
       - name: Warn that the Gmail secrets are missing

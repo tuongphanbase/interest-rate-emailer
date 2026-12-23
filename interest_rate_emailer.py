@@ -1792,10 +1792,17 @@ def load_previous_rates():
         return None
 
 
-def save_rates(results):
+def save_rates(results, previous_rates=None):
+    """Save this run's rates. A source that failed this run keeps the rate
+    it had before, so its next good run compares against a real number."""
     snapshot = {"central_banks": {}, "commercial_banks": {}, "special_products": {}}
+    if isinstance(previous_rates, dict):
+        for section in snapshot:
+            old = previous_rates.get(section)
+            if isinstance(old, dict):
+                snapshot[section] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in old.items()}
     for name, r in results.get("central_banks", {}).items():
-        entry = {}
+        entry = snapshot["central_banks"].get(name) or {}
         if r["policy"].get("ok"):
             entry["policy"] = r["policy"]["rate"]
         if r["deposit"].get("ok"):
@@ -2056,19 +2063,27 @@ def _terms_signature(terms):
 
 
 def has_changed(results, previous_rates):
+    """True when a rate that the previous run read now reads differently, by
+    the same rule as the email's "was X%" badges. A source missing last time
+    (it failed), or a term only one of the two runs lists, is not a change:
+    otherwise a source that fails one run and works the next would send an
+    email with nothing new in it."""
     if previous_rates is None:
         return True
     for name, r in results.get("central_banks", {}).items():
         prev = prev_entry(previous_rates, name)
-        if r["policy"].get("ok") and normalize_rate(prev.get("policy")) != normalize_rate(r["policy"]["rate"]):
+        if r["policy"].get("ok") and rate_changed(prev.get("policy"), r["policy"]["rate"]):
             return True
-        if r["deposit"].get("ok") and normalize_rate(prev.get("deposit")) != normalize_rate(r["deposit"]["rate"]):
+        if r["deposit"].get("ok") and rate_changed(prev.get("deposit"), r["deposit"]["rate"]):
             return True
     for name, r in results.get("commercial_banks", {}).items():
-        if r.get("ok") and _terms_signature(prev_commercial_terms(previous_rates, name)) != _terms_signature(r["terms"]):
+        prev_terms = prev_commercial_terms(previous_rates, name)
+        if not (r.get("ok") and prev_terms):
+            continue
+        if any(term_row_changed(t, p) for t, p in pair_with_previous(r["terms"], prev_terms)):
             return True
     for name, r in results.get("special_products", {}).items():
-        if r.get("ok") and normalize_rate(prev_special_rate(previous_rates, name)) != normalize_rate(r["rate"]):
+        if r.get("ok") and rate_changed(prev_special_rate(previous_rates, name), r["rate"]):
             return True
     return False
 
@@ -2624,7 +2639,7 @@ def cmd_generate():
         print("No rate changes since last run, skipping email.")
         open(EMAIL_BODY_FILE, "w").close()
         open(EMAIL_HTML_FILE, "w").close()
-        save_rates(results)
+        save_rates(results, previous_rates)
         return
 
     chart = history_chart(history)
@@ -2640,7 +2655,7 @@ def cmd_generate():
         f.write(html_body)
 
     print(text_body)
-    save_rates(results)
+    save_rates(results, previous_rates)
 
 
 def cmd_send():
