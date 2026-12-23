@@ -1890,6 +1890,31 @@ def average_series(history):
     return [(day, sum([v for d, v in rows if d <= day][-1] for rows in banks) / len(banks)) for day in days]
 
 
+CHART_PAGE_FILE = os.path.join("docs", "chart.json")  # the status page's "Những ngày qua"
+
+
+def save_page_chart(history):
+    """The email's chart for the status page (docs/chart.json), in Vietnamese,
+    on every run with rates, email or not: the average 12-month deposit rate
+    and the rates that changed in the last CHART_DAYS days, biggest change
+    first. Written only when it changes; never stops the run."""
+    try:
+        today = now_vn().date()
+
+        def panel(name, rows):
+            return botchart.panel(name, rows, unit="%", decimals=2, days=CHART_DAYS, today=today, step=True)
+
+        panels = botchart.enough(panel(name, rows) for name, rows in history.items())
+        moved = sorted((p for p in panels if p["low"] != p["high"]),
+                       key=lambda p: abs(p["last"] - p["first"]), reverse=True)
+        average = panel("Trung bình tiết kiệm 12 tháng", average_series(history))
+        note = "Chỉ vẽ các lãi suất có thay đổi." if moved else (
+            f"Không lãi suất nào trong {len(panels)} lãi suất theo dõi thay đổi trong {CHART_DAYS} ngày qua.")
+        botchart.save_page(CHART_PAGE_FILE, ([average] if average else []) + moved[:CHART_PANELS - 1], note=note)
+    except Exception as e:  # noqa: BLE001
+        print(f"Could not update {CHART_PAGE_FILE}: {e}")
+
+
 def history_chart(history):
     """The average 12-month deposit rate and every rate that changed in the
     last CHART_DAYS days, biggest change first. Rates move rarely, so flat
@@ -2634,6 +2659,7 @@ def cmd_generate():
         report_status("warning", f"{len(failed)} nguồn lãi suất lỗi: {', '.join(failed)}.")
     previous_rates = load_previous_rates()
     history = update_rate_history(results)
+    save_page_chart(history)
 
     if SEND_ONLY_ON_CHANGE and not has_changed(results, previous_rates):
         print("No rate changes since last run, skipping email.")
