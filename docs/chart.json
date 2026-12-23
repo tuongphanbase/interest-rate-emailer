@@ -5,19 +5,19 @@
   {
    "title": "Trung bình tiết kiệm 12 tháng",
    "detail": "",
-   "value": "5,72%",
+   "value": "5,73%",
    "change": "▼ -0,06 điểm %",
    "tone": "bad",
    "since": "so với 22/12",
-   "low": "5,72%",
+   "low": "5,73%",
    "high": "5,79%",
    "low_word": "thấp nhất",
    "high_word": "cao nhất",
-   "summary": "Trung bình tiết kiệm 12 tháng: 5,72%, ▼ -0,06 điểm % so với 22/12 (thấp nhất 5,72%, cao nhất 5,79%)",
+   "summary": "Trung bình tiết kiệm 12 tháng: 5,73%, ▼ -0,06 điểm % so với 22/12 (thấp nhất 5,73%, cao nhất 5,79%)",
    "step": true,
    "scale": [
-    5.255,
-    6.255
+    5.255000000000001,
+    6.255000000000001
    ],
    "points": [
     [
@@ -26,7 +26,7 @@
     ],
     [
      "2026-12-23",
-     5.725
+     5.7250000000000005
     ]
    ]
   },
