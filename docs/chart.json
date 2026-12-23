@@ -5,15 +5,15 @@
   {
    "title": "Trung bình tiết kiệm 12 tháng",
    "detail": "",
-   "value": "5,73%",
-   "change": "▼ -0,06 điểm %",
-   "tone": "bad",
-   "since": "so với 22/12",
+   "value": "5,79%",
+   "change": "không đổi",
+   "tone": "",
+   "since": "từ 22/12",
    "low": "5,73%",
    "high": "5,79%",
    "low_word": "thấp nhất",
    "high_word": "cao nhất",
-   "summary": "Trung bình tiết kiệm 12 tháng: 5,73%, ▼ -0,06 điểm % so với 22/12 (thấp nhất 5,73%, cao nhất 5,79%)",
+   "summary": "Trung bình tiết kiệm 12 tháng: 5,79%, không đổi so với 22/12 (thấp nhất 5,73%, cao nhất 5,79%)",
    "step": true,
    "scale": [
     5.255000000000001,
@@ -27,21 +27,25 @@
     [
      "2026-12-23",
      5.7250000000000005
+    ],
+    [
+     "2026-12-24",
+     5.785
     ]
    ]
   },
   {
    "title": "MB Bank, 12-month",
    "detail": "",
-   "value": "5,70%",
-   "change": "▼ -0,60 điểm %",
-   "tone": "bad",
-   "since": "so với 22/12",
+   "value": "6,30%",
+   "change": "không đổi",
+   "tone": "",
+   "since": "từ 22/12",
    "low": "5,70%",
    "high": "6,30%",
    "low_word": "thấp nhất",
    "high_word": "cao nhất",
-   "summary": "MB Bank, 12-month: 5,70%, ▼ -0,60 điểm % so với 22/12 (thấp nhất 5,70%, cao nhất 6,30%)",
+   "summary": "MB Bank, 12-month: 6,30%, không đổi so với 22/12 (thấp nhất 5,70%, cao nhất 6,30%)",
    "step": true,
    "scale": [
     5.5,
@@ -55,6 +59,10 @@
     [
      "2026-12-23",
      5.7
+    ],
+    [
+     "2026-12-24",
+     6.3
     ]
    ]
   }
