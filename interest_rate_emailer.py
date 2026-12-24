@@ -1834,10 +1834,19 @@ def rate_number(rate):
     return max(float(n) for n in numbers) if numbers else None
 
 
+COUNTER_SUFFIX = " counter"  # "MB Bank, 12-month counter": the at-the-counter rate
+
+
 def rates_to_track(results):
     """{name: percent} of every rate that came back this run: each central
-    bank's policy and deposit rate, and each commercial bank's 12-month rate
-    (the online one, usually the best on offer)."""
+    bank's policy and deposit rate, and each commercial bank's 12-month rate.
+
+    "<bank>, 12-month" is the online rate (usually the best on offer). When a
+    bank's sheet has no online rate, its counter rate goes to its own line,
+    "<bank>, 12-month counter", and the online line keeps its last value:
+    the two are different products, and mixing them drew a fake cut when MB
+    Bank's own page (counter rates only) replaced 24hmoney.vn on 22/12/2026
+    (online 6.3% -> counter 5.7%)."""
     out = {}
     for name, r in results.get("central_banks", {}).items():
         for kind in ("policy", "deposit"):
@@ -1846,7 +1855,11 @@ def rates_to_track(results):
     for name, r in results.get("commercial_banks", {}).items():
         if r.get("ok"):
             term = next((t for t in r.get("terms") or [] if term_months(t["term"]) == 12), {})
-            out[f"{name}, 12-month"] = rate_number(term.get("online")) or rate_number(term.get("counter"))
+            online = rate_number(term.get("online"))
+            if online is not None:
+                out[f"{name}, 12-month"] = online
+            else:
+                out[f"{name}, 12-month{COUNTER_SUFFIX}"] = rate_number(term.get("counter"))
     return {name: value for name, value in out.items() if value is not None}
 
 
@@ -1890,6 +1903,16 @@ def average_series(history):
     return [(day, sum([v for d, v in rows if d <= day][-1] for rows in banks) / len(banks)) for day in days]
 
 
+def page_name(name):
+    """A history line's name for the Vietnamese status page:
+    "MB Bank, 12-month counter" -> "MB Bank, 12 tháng tại quầy"."""
+    for end, vi in (((", 12-month" + COUNTER_SUFFIX), ", 12 tháng tại quầy"), (", 12-month", ", 12 tháng online"),
+                    (", policy", ", lãi suất điều hành"), (", deposit", ", lãi suất tiền gửi")):
+        if name.endswith(end):
+            return name[:-len(end)] + vi
+    return name
+
+
 CHART_PAGE_FILE = os.path.join("docs", "chart.json")  # the status page's "Những ngày qua"
 
 
@@ -1904,7 +1927,7 @@ def save_page_chart(history):
         def panel(name, rows):
             return botchart.panel(name, rows, unit="%", decimals=2, days=CHART_DAYS, today=today, step=True)
 
-        panels = botchart.enough(panel(name, rows) for name, rows in history.items())
+        panels = botchart.enough(panel(page_name(name), rows) for name, rows in history.items())
         moved = sorted((p for p in panels if p["low"] != p["high"]),
                        key=lambda p: abs(p["last"] - p["first"]), reverse=True)
         average = panel("Trung bình tiết kiệm 12 tháng", average_series(history))

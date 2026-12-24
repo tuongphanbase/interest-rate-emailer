@@ -64,6 +64,22 @@ class HistoryTest(unittest.TestCase):
         self.history((9, "BIDV, 12-month", 5.0), (3, "ACB, 12-month", 9.0))
         self.assertEqual([v for _, v in bot.average_series(bot.load_rate_history())], [5.0])
 
+    def test_online_and_counter_rates_are_separate_lines(self):
+        # MB Bank's own page has counter rates only: its counter rate gets a
+        # line of its own and the online line holds, instead of a fake cut.
+        self.history((9, "MB Bank, 12-month", 6.3), (9, "BIDV, 12-month", 5.4))
+        res = results(banks={"BIDV": "5.40%", "MB Bank": "-"})
+        res["commercial_banks"]["MB Bank"]["terms"][1]["counter"] = "5,70%"
+        history = bot.update_rate_history(res)
+        self.assertEqual([v for _, v in history["MB Bank, 12-month"]], [6.3])
+        self.assertEqual([v for _, v in history["MB Bank, 12-month counter"]], [5.7])
+        self.assertEqual([v for _, v in bot.average_series(history)], [5.85])  # online lines only
+
+    def test_page_names_are_vietnamese(self):
+        self.assertEqual(bot.page_name("MB Bank, 12-month counter"), "MB Bank, 12 tháng tại quầy")
+        self.assertEqual(bot.page_name("MB Bank, 12-month"), "MB Bank, 12 tháng online")
+        self.assertEqual(bot.page_name("US Federal Reserve, policy"), "US Federal Reserve, lãi suất điều hành")
+
     def test_nothing_moved(self):
         self.history((9, "BIDV, 12-month", 5.4), (9, "ACB, 12-month", 5.2))
         chart = bot.history_chart(bot.load_rate_history())
