@@ -1,5 +1,7 @@
 # Central Bank Interest Rates -> Email (runs on GitHub Actions, no local computer needed)
 
+Live page: https://tuongphanbase.github.io/interest-rate-emailer/
+
 This repo emails you a daily summary of **both** the policy rate and the
 average commercial bank deposit rate for six major economies,
 automatically, using GitHub's free scheduled-workflow runners. Nothing
