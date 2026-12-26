@@ -1,23 +1,23 @@
 {
- "caption": "Chỉ vẽ các lãi suất có thay đổi. Xanh là tăng, đỏ là giảm. Số nhỏ là mức thấp nhất và cao nhất.",
+ "caption": "Không lãi suất nào trong 22 lãi suất theo dõi thay đổi trong 180 ngày qua. Xanh là tăng, đỏ là giảm.",
  "empty": "",
  "panels": [
   {
    "title": "Trung bình tiết kiệm 12 tháng",
    "detail": "",
-   "value": "5,92%",
-   "change": "▲ +0,14 điểm %",
-   "tone": "good",
-   "since": "so với 22/12",
-   "low": "5,79%",
-   "high": "5,92%",
+   "value": "5,79%",
+   "change": "không đổi",
+   "tone": "",
+   "since": "từ 22/12",
+   "low": "",
+   "high": "",
    "low_word": "thấp nhất",
    "high_word": "cao nhất",
-   "summary": "Trung bình tiết kiệm 12 tháng: 5,92%, ▲ +0,14 điểm % so với 22/12 (thấp nhất 5,79%, cao nhất 5,92%)",
+   "summary": "Trung bình tiết kiệm 12 tháng: 5,79%, không đổi so với 22/12",
    "step": true,
    "scale": [
-    5.355,
-    6.355
+    5.285,
+    6.285
    ],
    "points": [
     [
@@ -30,35 +30,7 @@
     ],
     [
      "2026-12-26",
-     5.925
-    ]
-   ]
-  },
-  {
-   "title": "BIDV, 12 tháng online",
-   "detail": "",
-   "value": "6,80%",
-   "change": "▲ +1,40 điểm %",
-   "tone": "good",
-   "since": "so với 22/12",
-   "low": "5,40%",
-   "high": "6,80%",
-   "low_word": "thấp nhất",
-   "high_word": "cao nhất",
-   "summary": "BIDV, 12 tháng online: 6,80%, ▲ +1,40 điểm % so với 22/12 (thấp nhất 5,40%, cao nhất 6,80%)",
-   "step": true,
-   "scale": [
-    5.4,
-    6.799999999999999
-   ],
-   "points": [
-    [
-     "2026-12-22",
-     5.4
-    ],
-    [
-     "2026-12-26",
-     6.8
+     5.785
     ]
    ]
   }
