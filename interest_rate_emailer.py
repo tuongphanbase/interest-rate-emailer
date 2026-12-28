@@ -16,7 +16,7 @@ bank rate is 4.5%?" confusion.
 Economies covered (each rendered as its own row, each rate degrades
 independently if it fails to fetch on a given run):
 
-1. United States - Fed Funds target rate via FRED API (free, needs a key); deposit rate via TradingEconomics
+1. United States - Fed Funds target rate via FRED (public CSV download, no key; the FRED API is used instead when FRED_API_KEY is set), New York Fed target range as fallback; deposit rate = FRED national 12-month CD rate (same route), TradingEconomics as fallback
 2. Euro Area - ECB main refinancing rate via ECB Statistical Data Warehouse API (no key); deposit rate via TradingEconomics
 3. United Kingdom - BOE Bank Rate via BOE's public statistics page (no key); deposit rate via TradingEconomics
 4. Japan - BOJ policy rate via TradingEconomics (BOJ's own site publishes decisions as PDFs with no parsable number)
@@ -36,9 +36,10 @@ Required environment variables (set as GitHub Actions secrets, or export locally
   GMAIL_ADDRESS          - sender gmail address
   GMAIL_APP_PASSWORD     - Gmail App Password (not your normal password)
   INTEREST_RATE_RECIPIENT - recipient email address
-  FRED_API_KEY           - free key from https://fred.stlouisfed.org/docs/api/api_key.html
 
 Optional environment variables:
+  FRED_API_KEY           - free key from https://fred.stlouisfed.org/docs/api/api_key.html;
+                            without it FRED's public CSV download is used
   SEND_ONLY_ON_CHANGE    - "true" to only email when a rate actually changed
                             since the last run (compares against last_rates.json)
 """
@@ -46,21 +47,22 @@ Optional environment variables:
 import os
 import re
 import sys
+import csv
 import json
 import html
 import time
-import smtplib
 import traceback
 import unicodedata
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 
 import requests
 from bs4 import BeautifulSoup
+
+import botchart
+import botkit
 
 # --- Config -----------------------------------------------------------------
 
@@ -80,8 +82,6 @@ INTEREST_RATE_RECIPIENT = os.environ.get("INTEREST_RATE_RECIPIENT")
 
 SEND_ONLY_ON_CHANGE = os.environ.get("SEND_ONLY_ON_CHANGE", "false").lower() == "true"
 
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 587
 
 EMAIL_BODY_FILE = "email_body.txt"
 EMAIL_HTML_FILE = "email_body.html"
@@ -141,18 +141,153 @@ def fix_encoding(resp):
 # --- Fetch --------------------------------------------------------------------
 
 
-def fetch_fed_rate():
-    """US Fed Funds target rate (upper bound) via FRED series DFEDTARU."""
+FRED_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
+# FRED's public "Download CSV" link on every series page. It needs no API
+# key, so the bot gets the same numbers when the FRED_API_KEY secret is not
+# set (or when the keyed API fails).
+FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+# New York Fed's public reference-rate API (no key): the latest effective
+# fed funds rate record carries the FOMC target range, used as a last
+# resort for the Fed rate if FRED cannot be reached at all.
+NYFED_EFFR_URL = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json"
+
+# FRED's national 12-month CD rate (FDIC national rates, updated monthly):
+# what US banks pay savers, the US counterpart of the deposit rates the
+# other five economies get from TradingEconomics. TradingEconomics has no
+# matching United States deposit page, so that lookup failed every run and
+# the whole US row was missing from the email and the state file.
+US_DEPOSIT_FRED_SERIES = os.environ.get("US_DEPOSIT_FRED_SERIES") or "NDR12MCD"
+
+_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _format_rate(value):
+    """'3.75' -> '3.75%', 4.0 -> '4.00%': keep FRED's own text when it is
+    a string, two decimals for numbers from JSON."""
+    if isinstance(value, (int, float)):
+        return f"{value:.2f}%"
+    return f"{value}%"
+
+
+def fetch_fred_api_latest(series_id):
+    """Latest real observation of a FRED series via the keyed API. FRED
+    marks a missing day with the value ".", so the newest row alone can be
+    empty: read the last few rows and take the newest one that is a number.
+    The key goes in params so it never appears in an error message's URL."""
     if not FRED_API_KEY:
         raise RuntimeError("FRED_API_KEY not set")
-    url = (
-        "https://api.stlouisfed.org/fred/series/observations"
-        f"?series_id=DFEDTARU&api_key={FRED_API_KEY}&file_type=json&sort_order=desc&limit=1"
+    resp = requests.get(
+        FRED_OBSERVATIONS_URL,
+        params={
+            "series_id": series_id,
+            "api_key": FRED_API_KEY,
+            "file_type": "json",
+            "sort_order": "desc",
+            "limit": 10,
+        },
+        headers=HEADERS,
+        timeout=15,
     )
-    resp = requests.get(url, headers=HEADERS, timeout=15)
-    resp.raise_for_status()
-    obs = resp.json()["observations"][0]
-    return {"rate": f"{obs['value']}%", "as_of": obs["date"]}
+    if resp.status_code >= 400:
+        raise RuntimeError(f"FRED returned HTTP {resp.status_code} for series {series_id}")
+    for obs in resp.json().get("observations", []):
+        value = (obs.get("value") or "").strip()
+        if _NUMBER_RE.fullmatch(value):
+            return {"rate": _format_rate(value), "as_of": obs.get("date", "")}
+    raise RuntimeError(f"FRED series {series_id} has no recent numeric observation")
+
+
+def parse_fred_csv(text, series_id):
+    """Newest numeric row of a fredgraph.csv download. The header is
+    'observation_date,<ID>' (older files say 'DATE,<ID>'), rows are oldest
+    first, and a missing day is '.' or empty."""
+    latest = None
+    for line in text.splitlines()[1:]:
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        date, value = parts[0], parts[1]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) and _NUMBER_RE.fullmatch(value):
+            if latest is None or date > latest["as_of"]:
+                latest = {"rate": _format_rate(value), "as_of": date}
+    if latest is None:
+        raise RuntimeError(f"FRED CSV for {series_id} has no numeric observation")
+    return latest
+
+
+def fetch_fred_csv_latest(series_id):
+    """Latest observation of a FRED series from the public CSV download,
+    which needs no API key. Only the last ~400 days are asked for, to keep
+    the download small (daily series go back decades)."""
+    start = (datetime.now(timezone.utc) - timedelta(days=400)).strftime("%Y-%m-%d")
+    resp = requests.get(
+        FRED_CSV_URL,
+        params={"id": series_id, "cosd": start},
+        headers={**HEADERS, "Accept": "text/csv,text/plain,*/*"},
+        timeout=20,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"FRED CSV returned HTTP {resp.status_code} for series {series_id}")
+    return parse_fred_csv(resp.text, series_id)
+
+
+def fetch_fred_latest(series_id):
+    """Latest observation of a FRED series: the keyed API when FRED_API_KEY
+    is set, otherwise (or if the API fails) the public CSV download."""
+    errors = []
+    if FRED_API_KEY:
+        try:
+            return fetch_fred_api_latest(series_id)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"FRED API: {e}")
+    try:
+        return fetch_fred_csv_latest(series_id)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"FRED CSV: {e}")
+    raise RuntimeError("; ".join(errors))
+
+
+def fetch_nyfed_target_upper():
+    """Upper bound of the FOMC target range from the New York Fed's latest
+    effective fed funds rate record (public API, no key)."""
+    resp = requests.get(NYFED_EFFR_URL, headers={**HEADERS, "Accept": "application/json"}, timeout=15)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"NY Fed returned HTTP {resp.status_code}")
+    for rec in resp.json().get("refRates", []):
+        upper = rec.get("targetRateTo")
+        if isinstance(upper, (int, float)):
+            return {"rate": _format_rate(upper), "as_of": rec.get("effectiveDate", "")}
+    raise RuntimeError("NY Fed EFFR record has no target range")
+
+
+def fetch_fed_rate():
+    """US Fed Funds target rate (upper bound): FRED series DFEDTARU (keyed
+    API or public CSV), then the New York Fed's target range."""
+    errors = []
+    try:
+        return fetch_fred_latest("DFEDTARU")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"FRED DFEDTARU: {e}")
+    try:
+        return fetch_nyfed_target_upper()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"NY Fed: {e}")
+    raise RuntimeError("; ".join(errors))
+
+
+def fetch_us_deposit_rate():
+    """US deposit rate: FRED's national 12-month CD rate (keyed API or
+    public CSV), otherwise TradingEconomics as before."""
+    errors = []
+    try:
+        return fetch_fred_latest(US_DEPOSIT_FRED_SERIES)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"FRED {US_DEPOSIT_FRED_SERIES}: {e}")
+    try:
+        return fetch_te_deposit_rate("united-states")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"TradingEconomics: {e}")
+    raise RuntimeError("; ".join(errors))
 
 
 def fetch_ecb_rate():
@@ -240,13 +375,16 @@ def fetch_te_deposit_rate(country_slug):
     text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
 
     rate_match = re.search(
-        r"Deposit (?:Interest Rate|Facility Rate).{0,40}?"
-        r"(?:remained unchanged at|increased to|decreased to|rose to|fell to|stood at|was)\s+"
-        r"([\d.]+)\s*percent(?:\s+in\s+([A-Za-z]+\.?\s*\d{4}|\d{4}))?",
+        r"Deposit (?:Interest )?(?:Rate|Facility Rate|Rates).{0,120}?"
+        r"(?:remained unchanged at|increased to|decreased to|rose to|fell to|stood at|was|averaged|is|at)\s+"
+        r"([\d.]+)\s*(?:percent|%)(?:\s+in\s+([A-Za-z]+\.?\s*\d{4}|\d{4}))?",
         text, re.I,
     )
     if not rate_match:
-        raise RuntimeError("Rate sentence not found - page markup may have changed")
+        raise RuntimeError(
+            "Rate sentence not found - page markup may have changed. "
+            f"Page text sample: {diagnostic_snippet(soup, r'[Dd]eposit')!r}"
+        )
 
     as_of = rate_match.group(2)
     if not as_of:
@@ -304,11 +442,11 @@ COMMERCIAL_BANK_SOURCES = [
     ("BIDV", "https://bidv.com.vn/vn/ca-nhan/cong-cu-tien-ich/lai-suat"),
     ("VietinBank", "https://www.vietinbank.vn/lai-suat-khcn"),
     ("Sacombank", "https://www.sacombank.com.vn/content/dam/sacombank/files/cong-cu/lai-suat/tien-gui/khcn/SACOMBANK_LAISUATNIEMYETTAIQUAY_KHCN_VIE.pdf"),
-    ("ACB", "https://acb.com.vn/en/interest-rate"),
+    ("ACB", "https://acb.com.vn/lai-suat-tien-gui"),
     ("HDBank", "https://hdbank.com.vn/vi/personal/cong-cu/interest-rate"),
-    ("TPBank", "https://tpb.vn/cn-tiet-kiem-tiet-kiem-thuong-linh-lai-dinh-ky"),
-    ("MB Bank", "https://www.mbbank.com.vn/Fee"),
-    ("VPBank", "https://www.vpbank.com.vn/ca-nhan/tiet-kiem"),
+    ("TPBank", "https://tpb.vn/cong-cu-tinh-toan/lai-suat"),
+    ("MB Bank", "https://www.mbbank.com.vn/ho-tro/bieu-lai-suat?tab=lai-suat-huy-dong"),
+    ("VPBank", "https://www.vpbank.com.vn/tai-lieu-bieu-mau"),
 ]
 
 
@@ -345,7 +483,7 @@ def normalize_rate(rate):
 
 
 def render_js_page(url, wait_selector=None, goto_timeout_ms=35000, selector_timeout_ms=40000,
-                    settle_ms=3000, attempts=3):
+                    settle_ms=3000, attempts=3, click_selector=None, after_click_selector=None):
     """Loads a page with a headless Chromium browser and returns the fully
     rendered HTML, for official bank pages whose content is populated by
     client-side JS. Uses "domcontentloaded" rather than "networkidle"/"load"
@@ -375,6 +513,11 @@ def render_js_page(url, wait_selector=None, goto_timeout_ms=35000, selector_time
     documented Playwright feature for exactly this purpose, not a hacky
     workaround - falls back to the bundled Chromium if the "chrome"
     channel isn't installed in the current environment.
+
+    click_selector, when given, is clicked once after wait_selector shows
+    (MB Bank keeps its rate table behind a "Xem trước" / preview button),
+    unless after_click_selector is already on the page; then the page
+    waits for after_click_selector.
     """
     from playwright.sync_api import sync_playwright
 
@@ -397,6 +540,11 @@ def render_js_page(url, wait_selector=None, goto_timeout_ms=35000, selector_time
                     page.goto(url, wait_until="domcontentloaded", timeout=goto_timeout_ms)
                     if wait_selector:
                         page.wait_for_selector(wait_selector, timeout=selector_timeout_ms)
+                    if click_selector and not (
+                            after_click_selector and page.query_selector(after_click_selector)):
+                        page.click(click_selector, timeout=selector_timeout_ms)
+                    if after_click_selector:
+                        page.wait_for_selector(after_click_selector, timeout=selector_timeout_ms)
                     page.wait_for_timeout(settle_ms)
                     return page.content()
                 finally:
@@ -524,7 +672,7 @@ def _parse_rate_table(table):
         if len(cells) < 2 or not re.search(r"\d", cells[0]):
             continue  # skip header row ("Kỳ hạn" / "Lãi suất")
         term, rate = cells[0], cells[1]
-        if not rate.endswith("%"):
+        if re.search(r"\d", rate) and not rate.endswith("%"):
             rate += "%"
         rates[term] = rate
     return rates
@@ -790,25 +938,114 @@ def fetch_sacombank_official_rates():
     return {"as_of": as_of, "terms": terms}
 
 
+ACB_RATES_URL = "https://acb.com.vn/lai-suat-tien-gui"
+ACB_TERM_RE = re.compile(r"^(\d+)T\*?$")
+
+
+def _acb_rate(cell):
+    """ACB writes rates with a decimal comma and no % sign ("4,90*"), and
+    leaves cells empty where a term isn't offered."""
+    cell = (cell or "").replace("*", "").strip()
+    return normalize_rate(cell) if PLAIN_RATE_PATTERN.fullmatch(cell) else "-"
+
+
+def parse_acb_rate_tables(soup):
+    """Reads ACB's Vietnamese rate page (acb.com.vn/lai-suat-tien-gui).
+
+    Main table: one row per term ("1T", "2T" ... "13T"), then a USD column
+    and 8 VND columns. The USD cell spans several rows, so only some rows
+    have it: the first VND column (TK Truyền Thống, interest paid at the
+    end of the term) is therefore counted from the right, 8 cells from the
+    end, rather than at a fixed position from the left.
+
+    Online table ("Tiền gửi Online (LCK)"): term columns across ("1 tháng"
+    ... "12 tháng") and one row per amount band; the first band ("< 200"
+    million VND) is the one used, as the plain retail rate.
+    """
+    counter, online = {}, {}
+    order = []
+    for table in soup.find_all("table"):
+        rows = [[c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])] for tr in table.find_all("tr")]
+        rows = [r for r in rows if r]
+        term_rows = [r for r in rows if ACB_TERM_RE.match(r[0])]
+        if term_rows and not counter:
+            for r in term_rows:
+                months = ACB_TERM_RE.match(r[0]).group(1)
+                vnd_cell = r[-8] if len(r) >= 9 else (r[1] if len(r) > 1 else "")
+                label = f"{months} tháng"
+                counter[label] = _acb_rate(vnd_cell)
+                order.append(label)
+            continue
+        header = next((r for r in rows if sum("tháng" in c.lower() for c in r) >= 2), None)
+        band = next((r for r in rows if r[0].lstrip().startswith("<")), None)
+        if header and band and not online:
+            term_headers = [c for c in header if re.search(r"tuần|tháng", c, re.I)]
+            values = band[-len(term_headers):]
+            for h, v in zip(term_headers, values):
+                online[" ".join(h.lower().split())] = _acb_rate(v)
+    for label in online:
+        if label not in order:
+            order.append(label)
+    return [
+        {"term": t, "counter": counter.get(t, "-"), "online": online.get(t, "-")}
+        for t in order
+        if counter.get(t, "-") != "-" or online.get(t, "-") != "-"
+    ]
+
+
 def fetch_acb_official_rates():
     """ACB's own official rate table, for every term listed.
 
-    ACB's page is a Next.js app: navigation content renders server-side
-    (confirmed directly), but the actual rate table appeared cut off in a
-    direct fetch - consistent with the table being populated by a
-    client-side data call after initial page load, the same pattern
-    Vietcombank's page has. A dedicated PDF for individual-customer rates
-    (as opposed to the business-customer one, which was found and isn't
-    the right one) could not be located either.
-
-    Uses the shared _fetch_generic_official_table helper, which waits on
-    rendered percentage text rather than a specific tag - Next.js sites
-    commonly render tabular data as styled <div> grids instead of a
-    semantic <table>, which is the likely reason a plain "wait for table"
-    strategy timed out here even after the real data had probably already
-    loaded (see that helper's docstring).
+    The English page (acb.com.vn/en/interest-rate) that this used to read
+    stopped rendering any rate table (confirmed Dec 2026: the run timed out
+    waiting for rate text that never appears). The Vietnamese page
+    acb.com.vn/lai-suat-tien-gui does render real <table>s once its
+    JavaScript runs, so this waits for a table there and reads it with
+    parse_acb_rate_tables.
     """
-    return _fetch_generic_official_table("https://acb.com.vn/en/interest-rate")
+    rendered_html = render_js_page(ACB_RATES_URL, wait_selector="table td")
+    soup = BeautifulSoup(rendered_html, "html.parser")
+    terms = parse_acb_rate_tables(soup)
+    if not terms:
+        raise RuntimeError(f"No ACB term rows parsed. Page text sample: {diagnostic_snippet(soup, r'Kỳ hạn')!r}")
+    return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
+
+
+class SourceBlockedError(RuntimeError):
+    """A bank's site answered with its own "blocked" page instead of the
+    document. The bot leaves it at that (no way around the block is tried)
+    and uses 24hmoney.vn for that bank."""
+
+
+def pdf_text_from_response(resp, bank):
+    """Text of a downloaded rate-sheet PDF. A bank's firewall can answer
+    with a JSON or HTML "blocked" page (HDBank's says "Blocked by HDBank
+    Security" with HTTP 200), which pypdf only reports as "Stream has ended
+    unexpectedly"; this names the real cause instead."""
+    import io
+    from pypdf import PdfReader
+
+    body = resp.content or b""
+    if not body.lstrip()[:5].startswith(b"%PDF"):
+        sample = re.sub(r"\s+", " ", body[:400].decode("utf-8", "replace")).strip()
+        if re.search(r"block|chặn|captcha|access denied|forbidden", sample, re.I):
+            raise SourceBlockedError(
+                f"{bank} site blocked the rate-sheet download (HTTP {resp.status_code}: {sample[:160]!r})")
+        raise RuntimeError(
+            f"{bank} rate sheet is not a PDF (HTTP {resp.status_code}, "
+            f"{resp.headers.get('content-type', '?')}): {sample[:160]!r}")
+    reader = PdfReader(io.BytesIO(body))
+    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    return re.sub(r"[ \t]+", " ", text)
+
+
+def _vn_date(text, pattern):
+    """'21-10-2026' / '26/11/2026' after pattern -> '2026-10-21', or None."""
+    match = re.search(pattern + r"\s*(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", text or "", re.I)
+    if not match:
+        return None
+    day, month, year = (int(g) for g in match.groups())
+    return f"{year:04d}-{month:02d}-{day:02d}"
 
 
 def fetch_hdbank_official_rates():
@@ -824,9 +1061,7 @@ def fetch_hdbank_official_rates():
     the same robust "first percentage after the term label" extraction
     rather than assuming a fixed column position.
     """
-    import io
     from urllib.parse import urljoin
-    from pypdf import PdfReader
 
     hub_url = "https://hdbank.com.vn/vi/personal/cong-cu/interest-rate"
     rendered_html = render_js_page(hub_url, wait_selector="a[href*='.pdf']")
@@ -849,9 +1084,7 @@ def fetch_hdbank_official_rates():
 
     pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=20)
     pdf_resp.raise_for_status()
-    reader = PdfReader(io.BytesIO(pdf_resp.content))
-    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    pdf_text = re.sub(r"[ \t]+", " ", pdf_text)
+    pdf_text = pdf_text_from_response(pdf_resp, "HDBank")
 
     def extract_section_terms(section_pattern):
         section_match = re.search(section_pattern, pdf_text, re.I | re.S)
@@ -883,77 +1116,101 @@ def fetch_hdbank_official_rates():
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
+TPBANK_RATES_URL = "https://tpb.vn/cong-cu-tinh-toan/lai-suat"
+
+
+def _cell_rate(text):
+    """'4.75' / '4,75%' -> '4.75%'; an empty or non-numeric cell -> '-'."""
+    text = (text or "").strip()
+    return normalize_rate(text) if PLAIN_RATE_PATTERN.fullmatch(text) else "-"
+
+
+def _month_term(label):
+    """'01 tháng' / '1 THÁNG' -> '1 tháng'; anything else (weeks, KKH) -> None."""
+    match = re.fullmatch(r"0*(\d+)\s*tháng", term_key(label), re.I)
+    return f"{int(match.group(1))} tháng" if match else None
+
+
+def _fold(text):
+    """Text for matching: composed accents (TPBank's page writes them
+    decomposed), lower case."""
+    return unicodedata.normalize("NFC", text or "").casefold()
+
+
+def parse_tpbank_rate_table(soup):
+    """TPBank's "Lãi suất" page (tpb.vn/cong-cu-tinh-toan/lai-suat) shows
+    the personal deposit table with columns KÌ HẠN | TIẾT KIỆM TRƯỜNG AN LỘC
+    | TIẾT KIỆM ĐIỆN TỬ | TIẾT KIỆM TÍNH LÃI CUỐI KỲ. Counter = the plain
+    end-of-term savings column, online = TIẾT KIỆM ĐIỆN TỬ. A term a
+    product doesn't offer is a blank cell, shown as "-"."""
+    for table in soup.find_all("table"):
+        rows = [[c.get_text(" ", strip=True) for c in r.find_all(["th", "td"])] for r in table.find_all("tr")]
+        header = next((r for r in rows if any("điện tử" in _fold(c) for c in r)), None)
+        if not header:
+            continue
+        online_i = next(i for i, c in enumerate(header) if "điện tử" in _fold(c))
+        counter_i = next((i for i, c in enumerate(header) if "cuối kỳ" in _fold(c)), None)
+        terms = []
+        for row in rows:
+            if len(row) != len(header) or row is header:
+                continue
+            term = _month_term(row[0])
+            if not term:
+                continue
+            counter = _cell_rate(row[counter_i]) if counter_i is not None else "-"
+            terms.append({"term": term, "counter": counter, "online": _cell_rate(row[online_i])})
+        if terms:
+            return terms
+    return []
+
+
+def tpbank_table_url(page_html):
+    """The address TPBank's own rate page loads its personal-customer table
+    from: the page's script runs $('#tab-1').load("/wps/wcm/connect" + path
+    + "?source=library&srv=cmpnt&cmpntid=..."), with path set just above.
+    Reading that same public fragment needs no browser."""
+    path = re.search(r"var\s+path\s*=\s*'([^']+)'", page_html)
+    component = re.search(
+        r"cmpntid=([0-9a-fA-F-]{20,})[\"']\s*;\s*\$\(\s*['\"]#tab-1['\"]\s*\)\.load", page_html)
+    if not (path and component):
+        return None
+    return (f"https://tpb.vn/wps/wcm/connect{path.group(1)}"
+            f"?source=library&srv=cmpnt&cmpntid={component.group(1)}")
+
+
 def fetch_tpbank_official_rates():
-    """TPBank's own official rate-sheet PDF, for every term listed in both
-    the "TIẾT KIỆM TẠI QUẦY" (at counter) and "TIẾT KIỆM KÊNH NGÂN HÀNG SỐ"
-    (digital banking channel = online) sections.
-
-    Like Techcombank's and HDBank's PDFs, TPBank's is hosted at a
-    content-ID-based URL that changes with each update (confirmed: two
-    different observed URLs at different dates), so the current link is
-    discovered from a product page each run rather than hardcoded.
+    """TPBank's own rate page (tpb.vn/cong-cu-tinh-toan/lai-suat). Its
+    table is loaded by the page's script from a public fragment, which is
+    read directly; if the page's script changes, the page is rendered in
+    the headless browser instead. (The bot used to look for a rate-sheet
+    PDF on a product page, but the only "lãi suất" link there is this
+    page, which it then read as a PDF.)
     """
-    import io
-    from urllib.parse import urljoin
-    from pypdf import PdfReader
-
-    hub_url = "https://tpb.vn/cn-tiet-kiem-tiet-kiem-thuong-linh-lai-dinh-ky"
-    rendered_html = render_js_page(hub_url, wait_selector="a[href*='.pdf']")
+    errors = []
+    try:
+        page = requests.get(TPBANK_RATES_URL, headers=HEADERS, timeout=20)
+        page.raise_for_status()
+        table_url = tpbank_table_url(fix_encoding(page).text)
+        if not table_url:
+            raise RuntimeError("table address not found in the page's script")
+        fragment = requests.get(table_url, headers={**HEADERS, "Referer": TPBANK_RATES_URL}, timeout=20)
+        fragment.raise_for_status()
+        terms = parse_tpbank_rate_table(BeautifulSoup(fix_encoding(fragment).text, "html.parser"))
+        if terms:
+            return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
+        errors.append("rate table fragment had no rate rows")
+    except Exception as e:  # noqa: BLE001
+        errors.append(str(e))
+    try:
+        rendered_html = render_js_page(TPBANK_RATES_URL, wait_selector="#tab-1 table")
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"TPBank rate table not read ({'; '.join(errors)}; browser: {e})") from e
     soup = BeautifulSoup(rendered_html, "html.parser")
-
-    # Try the filename pattern first, then fall back to matching by the
-    # link's visible text (catches "lãi suất" even if the filename doesn't
-    # literally contain "BieuLaiSuat") before ever falling back to "any
-    # PDF" - a previous run grabbed a fee schedule PDF this way, since
-    # nothing there confirms it's actually the rate document.
-    pdf_link = soup.find("a", href=re.compile(r"(?:bieu.{0,3}lai.{0,3}suat|lai.{0,3}suat)", re.I))
-    if not pdf_link:
-        for a in soup.find_all("a", href=re.compile(r"\.pdf", re.I)):
-            link_text = a.get_text(strip=True).lower()
-            if "lãi suất" in link_text or "lai suat" in link_text:
-                pdf_link = a
-                break
-    if not pdf_link:
-        pdf_link = soup.find("a", href=re.compile(r"\.pdf", re.I))
-    if not pdf_link:
+    terms = parse_tpbank_rate_table(soup)
+    if not terms:
         raise RuntimeError(
-            f"Rate-sheet PDF link not found on hub page. Page text sample: {diagnostic_snippet(soup, r'pdf')!r}"
-        )
-    pdf_url = urljoin(hub_url, pdf_link["href"])
-
-    pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=20)
-    pdf_resp.raise_for_status()
-    reader = PdfReader(io.BytesIO(pdf_resp.content))
-    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    pdf_text = re.sub(r"[ \t]+", " ", pdf_text)
-
-    def extract_section_terms(section_pattern):
-        section_match = re.search(section_pattern, pdf_text, re.I | re.S)
-        if not section_match:
-            return {}
-        section = section_match.group(0)
-        rows = {}
-        for term_match in re.finditer(
-            r"((?:Không kỳ hạn|Dưới \d+|Từ \d+ đến dưới \d+|\d+)\s*tháng)\s*\n?\s*(\d+\.\d+)%",
-            section,
-        ):
-            term_label, rate = term_match.group(1).strip(), term_match.group(2)
-            rows.setdefault(term_label, f"{rate}%")
-        return rows
-
-    counter_rates = extract_section_terms(r"TIẾT KIỆM TẠI QUẦY.*?(?=TIẾT KIỆM KÊNH NGÂN HÀNG SỐ|$)")
-    online_rates = extract_section_terms(r"TIẾT KIỆM KÊNH NGÂN HÀNG SỐ.*?(?=LÃI SUẤT CÁC LOẠI NGOẠI TỆ|$)")
-    if not counter_rates and not online_rates:
-        raise RuntimeError(f"No term rows parsed from PDF {pdf_url}. Text sample: {pdf_text[:300]!r}")
-
-    term_order = list(counter_rates.keys())
-    for t in online_rates:
-        if t not in term_order:
-            term_order.append(t)
-    terms = [
-        {"term": t, "counter": counter_rates.get(t, "-"), "online": online_rates.get(t, "-")}
-        for t in term_order
-    ]
+            f"No TPBank rate table found ({'; '.join(errors)}). "
+            f"Page text sample: {diagnostic_snippet(soup, r'(?i)kì hạn')!r}")
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
@@ -1013,88 +1270,323 @@ def _fetch_generic_official_table(url):
     return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
 
 
+MB_RATES_URL = "https://www.mbbank.com.vn/ho-tro/bieu-lai-suat?tab=lai-suat-huy-dong"
+
+
+def parse_mb_rate_table(soup):
+    """MB Bank's deposit rate sheet ("Lãi suất huy động MB"): the first
+    table under "Lãi suất tiết kiệm khách hàng cá nhân bằng đồng Việt Nam",
+    columns Kỳ hạn | under 1 billion VND: paid at end, upfront, monthly |
+    over 1 billion: the same three. The sheet has no separate online rate,
+    so counter = under 1 billion, interest paid at end of term, and online
+    is "-". Only month terms are kept (not KKH or weeks). The page then
+    repeats the table for central and southern branches and for foreign
+    currencies; only the first VND table is read."""
+    for table in soup.find_all("table"):
+        rows = [[c.get_text(" ", strip=True) for c in r.find_all(["th", "td"])] for r in table.find_all("tr")]
+        head = _fold(" ".join(" ".join(r) for r in rows[:2]))
+        if "kỳ hạn" not in head or "dưới 1 tỷ" not in head:
+            continue
+        terms = []
+        for row in rows:
+            term = _month_term(row[0]) if row else None
+            if term and len(row) >= 2:
+                terms.append({"term": term, "counter": _cell_rate(row[1]), "online": "-"})
+        if terms:
+            return terms
+    return []
+
+
 def fetch_mb_official_rates():
-    """MB Bank's own official rate table - lowest confidence of any
-    fetcher in this file. During development, MB Bank's page turned out
-    to be almost entirely unrendered template placeholders even in its
-    navigation menu (not just the rate table), a step beyond what
-    VietinBank or ACB showed. No dedicated PDF or simpler alternative page
-    could be found either. Kept as a real attempt rather than skipped
-    outright via the shared _fetch_generic_official_table helper (see its
-    docstring for the table-vs-text-pattern fix), but genuinely still
-    likely to report "unavailable" - that's an honest outcome given what's
-    known about this page, not a bug.
-    """
-    return _fetch_generic_official_table("https://www.mbbank.com.vn/Fee")
+    """MB Bank's own deposit rate sheet. The page lists the current sheet
+    as a card; its table shows after the card's "Xem trước" (preview)
+    button is pressed, so the headless browser presses it."""
+    rendered_html = render_js_page(
+        MB_RATES_URL,
+        wait_selector="text=Xem trước",
+        click_selector="text=Xem trước",
+        after_click_selector="table:has-text('dưới 1 tỷ')",
+        # MB's page is slow from GitHub's runners: one Check sources run read
+        # it in 54 s, the next timed out at 40 s on every try.
+        goto_timeout_ms=60000,
+        selector_timeout_ms=75000,
+    )
+    soup = BeautifulSoup(rendered_html, "html.parser")
+    terms = parse_mb_rate_table(soup)
+    if not terms:
+        raise RuntimeError(
+            f"No MB Bank rate table found. Page text sample: {diagnostic_snippet(soup, r'(?i)kỳ hạn')!r}")
+    as_of = _vn_date(soup.get_text(" ", strip=True), r"hiệu lực từ ngày") or now_vn().strftime("%Y-%m-%d")
+    return {"as_of": as_of, "terms": terms}
+
+
+VPBANK_DOCS_URL = (
+    "https://www.vpbank.com.vn/tai-lieu-bieu-mau?path=%2Ftai-lieu-bieu-mau%2Flai-suat-huy-dong"
+    "%2Fkhach-hang-ca-nhan%2F{year}&category=%2Ftai-lieu-bieu-mau%2Flai-suat-huy-dong"
+)
+
+
+def pick_vpbank_rate_sheet(soup, base_url):
+    """The newest personal deposit rate sheet linked on VPBank's documents
+    page (category "Lãi suất huy động", "Khách hàng cá nhân"): links under
+    /lai-suat-huy-dong/khcn/ ending in .pdf, newest by the "từ ngày
+    DD/MM/YYYY" date in the link text, else the first one."""
+    from urllib.parse import urljoin
+
+    best = None
+    for a in soup.find_all("a", href=re.compile(r"lai-suat-huy-dong/khcn/.*\.pdf", re.I)):
+        date = _vn_date(a.get_text(" ", strip=True), r"ngày") or ""
+        if best is None or date > best[0]:
+            best = (date, urljoin(base_url, a["href"]))
+    return best[1] if best else None
+
+
+def _numbers_after(text, label_pattern):
+    """The run of decimal numbers right after the first match of
+    label_pattern, e.g. the rates on the '< 1 tỷ' row."""
+    match = re.search(label_pattern, text)
+    if not match:
+        return []
+    return re.findall(r"\d+[.,]\d+", re.match(r"[\s\d.,]*", text[match.end():]).group(0))
+
+
+def parse_vpbank_rate_sheet(pdf_text):
+    """VPBank's "Biểu lãi suất huy động vốn bằng VND dành cho khách hàng cá
+    nhân" PDF. Section 1 (tiết kiệm thường, interest paid at end of term)
+    has a "Tại quầy" table and a "Kênh Online" table; each has the terms
+    as columns (1-3 tuần, 1T, 2T ... 36T) and one row per deposit size.
+    The smallest size row ("< 1 tỷ") is read; the 1-3 week rate is a cell
+    spanning every row, so it may or may not appear on that row's line."""
+    section = re.search(r"lĩnh lãi cuối kỳ(.*?)(?:\n\s*2\s*\.|trả lãi trước|$)", pdf_text, re.I | re.S)
+    section = section.group(1) if section else pdf_text
+    online_at = re.search(r"Kênh\s*Online", section, re.I)
+    parts = {"counter": section[:online_at.start()] if online_at else section,
+             "online": section[online_at.end():] if online_at else ""}
+    rates = {}
+    months = None
+    for channel, part in parts.items():
+        part_months = [int(m) for m in re.findall(r"(?<![\d.,])(\d{1,2})\s*T\b", part)]
+        if part_months:
+            months = part_months
+        if not months:
+            continue
+        values = _numbers_after(part, r"<\s*1\s*tỷ")
+        if len(values) == len(months) + 1:
+            values = values[1:]  # the 1-3 week rate came first on this line
+        if len(values) != len(months):
+            continue
+        rates[channel] = dict(zip(months, (normalize_rate(v) for v in values)))
+    if not rates:
+        if len(re.findall(r"\d+[.,]\d+", pdf_text)) < 10:
+            raise RuntimeError(
+                "VPBank's rate sheet has no readable numbers: the PDF draws its tables as "
+                "pictures, not text, so they can't be read without OCR")
+        raise RuntimeError(f"No '< 1 tỷ' rate row read. Text sample: {section[:300]!r}")
+    all_months = sorted(set().union(*(r.keys() for r in rates.values())))
+    return [{"term": f"{m} tháng",
+             "counter": rates.get("counter", {}).get(m, "-"),
+             "online": rates.get("online", {}).get(m, "-")} for m in all_months]
+
+
+# VPBank's sheet lists these terms (months) as its columns. Used only to
+# fill in header cells that OCR misreads ("77" for 7T, "TIT" for 11T), and
+# only when every header it did read agrees with this list.
+VPBANK_SHEET_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 18, 24, 36]
+VPBANK_OCR_MAX_GAP = 1.5  # percentage points from 24hmoney.vn before the OCR read is distrusted
+
+
+def ocr_pdf_first_page(pdf_bytes, dpi=300):
+    """Tesseract's word list (TSV) for the first page of a PDF, rendered
+    with pdftoppm. Needs the tesseract-ocr and poppler-utils packages
+    (installed by the workflows)."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    for tool in ("pdftoppm", "tesseract"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"OCR not available: {tool} is not installed")
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_path = os.path.join(tmp, "sheet.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(pdf_bytes)
+        subprocess.run(["pdftoppm", "-r", str(dpi), "-f", "1", "-l", "1", "-png", pdf_path,
+                        os.path.join(tmp, "page")], check=True, capture_output=True, timeout=120)
+        images = sorted(n for n in os.listdir(tmp) if n.startswith("page") and n.endswith(".png"))
+        if not images:
+            raise RuntimeError("pdftoppm made no page image")
+        done = subprocess.run(["tesseract", os.path.join(tmp, images[0]), "stdout", "--psm", "11",
+                               "-l", "eng", "tsv"], check=True, capture_output=True, timeout=180)
+        return done.stdout.decode("utf-8", "replace")
+
+
+def _ocr_words(tsv_text):
+    """Tesseract TSV -> [{text, x (centre), y (centre)}] for non-empty words."""
+    words = []
+    lines = tsv_text.splitlines()
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) < 12 or not cols[11].strip():
+            continue
+        left, top, width, height = (int(float(c)) for c in cols[6:10])
+        words.append({"text": cols[11].strip(), "x": left + width / 2, "y": top + height / 2})
+    return words
+
+
+def parse_vpbank_ocr(tsv_text):
+    """Section 1 of VPBank's sheet (interest paid at end of term) as read by
+    OCR: the first '< 1 tỷ' row is the "Tại quầy" (counter) table, the
+    second the "Kênh Online" table. Each row's rates are matched to the
+    term headers above them by column position. Raises if the layout
+    isn't what's expected, so the bot falls back to 24hmoney.vn."""
+    words = _ocr_words(tsv_text)
+    rate_re = re.compile(r"^\d{1,2}[.,]\d{2}$")
+    row_labels = [w for w in words if re.match(r"^<\s*1\s*t", w["text"], re.I)]
+    row_labels.sort(key=lambda w: w["y"])
+    if len(row_labels) < 2:
+        raise RuntimeError(f"OCR found {len(row_labels)} '< 1 tỷ' row(s), expected 2")
+    counter_row, online_row = row_labels[0], row_labels[1]
+    if not any(re.match(r"^online$", w["text"], re.I) and counter_row["y"] < w["y"] < online_row["y"]
+               for w in words):
+        raise RuntimeError("OCR did not find 'Kênh Online' between the two '< 1 tỷ' rows")
+
+    def read_row(label):
+        cells = sorted((w for w in words if abs(w["y"] - label["y"]) < 25 and w["x"] > label["x"]
+                        and rate_re.match(w["text"])), key=lambda w: w["x"])
+        headers = sorted((w for w in words if label["y"] - 260 < w["y"] < label["y"] - 60
+                          and any(abs(w["x"] - c["x"]) < 45 for c in cells)), key=lambda w: w["x"])
+        if len(headers) != len(cells) or len(cells) < 10:
+            raise RuntimeError(f"OCR read {len(cells)} rates and {len(headers)} term headers on one row")
+        parsed = [int(m.group(1)) if (m := re.fullmatch(r"(\d{1,2})T", h["text"])) else None
+                  for h in headers]
+        if all(parsed) and parsed == sorted(set(parsed)):
+            months = parsed
+        elif (len(parsed) == len(VPBANK_SHEET_MONTHS)
+              and sum(p is not None for p in parsed) >= len(parsed) // 2
+              and all(p is None or p == m for p, m in zip(parsed, VPBANK_SHEET_MONTHS))):
+            months = VPBANK_SHEET_MONTHS
+        else:
+            raise RuntimeError(f"OCR term headers don't match VPBank's terms: {[h['text'] for h in headers]}")
+        rates = {}
+        for month, cell in zip(months, cells):
+            value = float(cell["text"].replace(",", "."))
+            if not 0.1 <= value <= 15:
+                raise RuntimeError(f"OCR read an unlikely rate {cell['text']} for {month} months")
+            rates[month] = normalize_rate(cell["text"])
+        return rates
+
+    counter, online = read_row(counter_row), read_row(online_row)
+    months = sorted(set(counter) | set(online))
+    return [{"term": f"{m} tháng", "counter": counter.get(m, "-"), "online": online.get(m, "-")}
+            for m in months]
+
+
+def check_against_24hmoney(terms, reference_terms, max_gap=VPBANK_OCR_MAX_GAP):
+    """Distrust an OCR read when a term both sources list differs from
+    24hmoney.vn by more than max_gap points (a misread digit, e.g. 6.30 read
+    as 8.30). Rates that moved a little since 24hmoney last updated pass."""
+    reference = {term_months(t["term"]): t for t in reference_terms}
+    compared = 0
+    for t in terms:
+        ref = reference.get(term_months(t["term"]))
+        if not ref:
+            continue
+        for key in ("counter", "online"):
+            ours, theirs = rate_number(t[key]), rate_number(ref.get(key))
+            if ours is None or theirs is None:
+                continue
+            compared += 1
+            if abs(ours - theirs) > max_gap:
+                raise RuntimeError(
+                    f"OCR read {t[key]} for {t['term']} ({key}) but 24hmoney.vn has {ref.get(key)}")
+    return compared
 
 
 def fetch_vpbank_official_rates():
-    """VPBank's own official rate-sheet PDF, for every term listed.
-
-    Found via research (not confirmed by direct inspection the way
-    Sacombank's PDF was): VPBank publishes a dated PDF under
-    /tai-lieu-bieu-mau/lai-suat-huy-dong/khcn/ (e.g.
-    "20221122-bieu-lai-suat-niem-yet.pdf" - old example, filename date
-    changes with updates), discoverable from their documents hub page.
-
-    VPBank's PDF is structured differently from every other bank here:
-    sections are split by interest payment method ("trả lãi trước" - paid
-    upfront vs "lĩnh lãi định kỳ" - paid periodically) rather than by
-    counter vs online, with both channels appearing together inside each
-    section. Lower confidence than the other PDF-based fetchers as a
-    result - the exact column layout wasn't confirmed by direct
-    inspection, so this makes a best-effort attempt at the periodic-payment
-    section (the more commonly-compared type) and takes the first two
-    distinct rate figures per term as a counter/online approximation
-    rather than asserting a precise column mapping it can't verify.
-    """
-    import io
-    from urllib.parse import urljoin
-    from pypdf import PdfReader
-
-    hub_url = "https://www.vpbank.com.vn/tai-lieu-bieu-mau"
-    rendered_html = render_js_page(hub_url, wait_selector="a[href*='.pdf']")
-    soup = BeautifulSoup(rendered_html, "html.parser")
-
-    pdf_link = soup.find("a", href=re.compile(r"lai-suat-huy-dong/khcn.*bieu-lai-suat-niem-yet.*\.pdf", re.I))
-    if not pdf_link:
-        pdf_link = soup.find("a", href=re.compile(r"bieu-lai-suat-niem-yet.*\.pdf", re.I))
-    if not pdf_link:
-        raise RuntimeError(
-            f"Rate-sheet PDF link not found on documents hub page. Page text sample: {diagnostic_snippet(soup, r'pdf')!r}"
-        )
-    pdf_url = urljoin(hub_url, pdf_link["href"])
-
-    pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=20)
+    """VPBank's own personal deposit rate sheet (PDF), found on its
+    documents page under "Lãi suất huy động" for this year (or last year,
+    early in January before a new sheet is out)."""
+    year = now_vn().year
+    pdf_url = None
+    for y in (year, year - 1):
+        url = VPBANK_DOCS_URL.format(year=y)
+        try:
+            rendered_html = render_js_page(url, wait_selector="a[href*='lai-suat-huy-dong/khcn']")
+        except Exception:  # noqa: BLE001 - no sheet listed for this year
+            continue
+        soup = BeautifulSoup(rendered_html, "html.parser")
+        pdf_url = pick_vpbank_rate_sheet(soup, url)
+        if pdf_url:
+            break
+    if not pdf_url:
+        raise RuntimeError("No personal deposit rate sheet linked on VPBank's documents page")
+    pdf_resp = requests.get(pdf_url, headers=HEADERS, timeout=30)
     pdf_resp.raise_for_status()
-    reader = PdfReader(io.BytesIO(pdf_resp.content))
-    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    pdf_text = re.sub(r"[ \t]+", " ", pdf_text)
+    pdf_text = pdf_text_from_response(pdf_resp, "VPBank")
+    try:
+        terms = parse_vpbank_rate_sheet(pdf_text)
+    except RuntimeError as text_error:
+        if "pictures" not in str(text_error):
+            raise
+        # The sheet's tables are drawn as pictures: read them with OCR,
+        # then check the numbers against 24hmoney.vn before trusting them.
+        tsv = ocr_pdf_first_page(pdf_resp.content)
+        terms = parse_vpbank_ocr(tsv)
+        try:
+            reference = fetch_bank_all_rates("vpbank")["terms"]
+        except Exception as e:  # noqa: BLE001 - the OCR read stands on its own checks then
+            print(f"VPBank OCR: 24hmoney.vn not available for the cross-check ({e})")
+            reference = []
+        check_against_24hmoney(terms, reference)
+        ocr_text = " ".join(w["text"] for w in _ocr_words(tsv))
+        as_of = _vn_date(ocr_text, r"ng[aà]y") or now_vn().strftime("%Y-%m-%d")
+        return {"as_of": f"{as_of} (read by OCR from VPBank's PDF)", "terms": terms}
+    as_of = _vn_date(pdf_text, r"từ ngày") or now_vn().strftime("%Y-%m-%d")
+    return {"as_of": as_of, "terms": terms}
 
-    section_match = re.search(
-        r"lĩnh lãi định kỳ.*?(?=BIỂU LÃI SUẤT HUY ĐỘNG VỐN BẰNG USD|$)", pdf_text, re.I | re.S
-    )
-    section = section_match.group(0) if section_match else pdf_text
 
-    terms = []
-    for term_match in re.finditer(
-        r"((?:Dưới \d+|Từ \d+ đến dưới \d+|\d+)\s*tháng)\s*\n?((?:\s*\d+\.\d+%){2,})",
-        section,
-    ):
-        term_label = term_match.group(1).strip()
-        values = re.findall(r"\d+\.\d+", term_match.group(2))
-        if len(values) < 2:
-            continue
-        counter, online = f"{values[0]}%", f"{values[1]}%"
-        if counter == "0.00%" and online == "0.00%":
-            continue
-        terms.append({"term": term_label, "counter": counter, "online": online})
+# 24hmoney.vn page for each bank, used only when the bank's own page or
+# PDF fails (see fetch_with_24hmoney_fallback). Banks change their sites
+# far more often than 24hmoney changes its one consistent table layout:
+# in Dec 2026 five of the ten official sources broke in the same week.
+FALLBACK_24HMONEY_SLUGS = {
+    "Vietcombank": "vietcombank",
+    "Techcombank": "techcombank",
+    "BIDV": "bidv",
+    "VietinBank": "vietinbank",
+    "Sacombank": "sacombank",
+    "ACB": "acb",
+    "HDBank": "hdbank",
+    "TPBank": "tpbank",
+    "MB Bank": "mbbank",
+    "VPBank": "vpbank",
+}
 
-    if not terms:
-        raise RuntimeError(
-            f"No term rows parsed from PDF {pdf_url}. Text sample: {section[:300]!r}"
-        )
-    return {"as_of": now_vn().strftime("%Y-%m-%d"), "terms": terms}
+
+def fetch_with_24hmoney_fallback(name, fetcher):
+    """Runs a bank's official fetcher, and if it fails, reads the same
+    bank's rates from 24hmoney.vn instead, so one changed bank site costs
+    a less direct source for that bank rather than a blank row. as_of says
+    which source was used, so the email shows it.
+    """
+    try:
+        return fetcher()
+    except Exception as official_error:
+        slug = FALLBACK_24HMONEY_SLUGS.get(name)
+        if not slug:
+            raise
+        print(f"{name} official source failed ({official_error}), trying 24hmoney.vn.")
+        try:
+            data = fetch_bank_all_rates(slug)
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f"{official_error} (24hmoney.vn fallback also failed: {fallback_error})"
+            ) from official_error
+        terms = [
+            {**t, "counter": normalize_rate(t["counter"]), "online": normalize_rate(t["online"])}
+            for t in data["terms"]
+        ]
+        return {"as_of": f"{data['as_of']} via 24hmoney.vn (bank site failed)", "terms": terms}
 
 
 COMMERCIAL_BANK_FETCHERS = [
@@ -1199,12 +1691,26 @@ def fetch_tcb_certificate_of_deposit_rate():
 
     matches = re.findall(r"profit up to\s*(\d+(?:\.\d+)?)\s*%\s*/\s*year", text, re.I)
     if not matches:
+        matches = tcb_cd_reference_table_rates(text)
+    if not matches:
         raise RuntimeError(
             f"Headline rate not found - page markup may have changed. "
             f"Page text sample: {diagnostic_snippet(soup, r'%')!r}"
         )
     rate = max(matches, key=float)
     return {"rate": f"{rate}%", "as_of": now_vn().strftime("%Y-%m-%d")}
+
+
+def tcb_cd_reference_table_rates(text):
+    """Techcombank dropped the "profit up to X%/year" headline (Dec 2026)
+    and now shows a "reference yield table": one row per holding period,
+    with a rate for each customer tier (Private, Priority, Inspire,
+    Others). This returns the rates on the 3-month row, the same holding
+    period the old headline quoted; the caller takes the highest, which is
+    what "up to" meant.
+    """
+    row = re.search(r"\b3 months?\b[^%]{0,20}?((?:\d+(?:\.\d+)?\s*%\s*){1,4})", text, re.I)
+    return re.findall(r"(\d+(?:\.\d+)?)\s*%", row.group(1)) if row else []
 
 
 SPECIAL_PRODUCT_FETCHERS = [
@@ -1286,10 +1792,17 @@ def load_previous_rates():
         return None
 
 
-def save_rates(results):
+def save_rates(results, previous_rates=None):
+    """Save this run's rates. A source that failed this run keeps the rate
+    it had before, so its next good run compares against a real number."""
     snapshot = {"central_banks": {}, "commercial_banks": {}, "special_products": {}}
+    if isinstance(previous_rates, dict):
+        for section in snapshot:
+            old = previous_rates.get(section)
+            if isinstance(old, dict):
+                snapshot[section] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in old.items()}
     for name, r in results.get("central_banks", {}).items():
-        entry = {}
+        entry = snapshot["central_banks"].get(name) or {}
         if r["policy"].get("ok"):
             entry["policy"] = r["policy"]["rate"]
         if r["deposit"].get("ok"):
@@ -1304,6 +1817,148 @@ def save_rates(results):
             snapshot["special_products"][name] = r["rate"]
     with open(STATE_FILE, "w") as f:
         json.dump(snapshot, f)
+
+
+# --- Rate history and its chart -----------------------------------------------
+
+RATE_HISTORY_FILE = "rate_history.csv"  # date,name,rate: a row only when a rate changes
+CHART_FILE = "email_chart.png"
+CHART_DAYS = 180
+CHART_PANELS = 8
+AVERAGE_NAME = "Average, 12-month deposit"
+
+
+def rate_number(rate):
+    """"5,4%" -> 5.4; "4.25% - 4.50%" -> 4.5 (the top of a range); None if there is no number."""
+    numbers = _NUMBER_RE.findall(str(rate or "").replace(",", ".").replace(" - ", " "))
+    return max(float(n) for n in numbers) if numbers else None
+
+
+COUNTER_SUFFIX = " counter"  # "MB Bank, 12-month counter": the at-the-counter rate
+
+
+def rates_to_track(results):
+    """{name: percent} of every rate that came back this run: each central
+    bank's policy and deposit rate, and each commercial bank's 12-month rate.
+
+    "<bank>, 12-month" is the online rate (usually the best on offer). When a
+    bank's sheet has no online rate, its counter rate goes to its own line,
+    "<bank>, 12-month counter", and the online line keeps its last value:
+    the two are different products, and mixing them drew a fake cut when MB
+    Bank's own page (counter rates only) replaced 24hmoney.vn on 22/12/2026
+    (online 6.3% -> counter 5.7%)."""
+    out = {}
+    for name, r in results.get("central_banks", {}).items():
+        for kind in ("policy", "deposit"):
+            if r.get(kind, {}).get("ok"):
+                out[f"{name}, {kind}"] = rate_number(r[kind]["rate"])
+    for name, r in results.get("commercial_banks", {}).items():
+        if r.get("ok"):
+            term = next((t for t in r.get("terms") or [] if term_months(t["term"]) == 12), {})
+            online = rate_number(term.get("online"))
+            if online is not None:
+                out[f"{name}, 12-month"] = online
+            else:
+                out[f"{name}, 12-month{COUNTER_SUFFIX}"] = rate_number(term.get("counter"))
+    return {name: value for name, value in out.items() if value is not None}
+
+
+def load_rate_history():
+    """{name: [(day, rate), ...]}, oldest first."""
+    history = {}
+    if os.path.exists(RATE_HISTORY_FILE):
+        with open(RATE_HISTORY_FILE, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                history.setdefault(row.get("name"), []).append((row.get("date"), row.get("rate")))
+    return {name: botchart.daily_last(rows) for name, rows in history.items() if name}
+
+
+def update_rate_history(results):
+    """Adds this run's rates to RATE_HISTORY_FILE where they differ from the
+    last ones, and returns the whole history. A source that failed this run
+    adds nothing, so its last rate simply holds."""
+    history = load_rate_history()
+    today = now_vn().date()
+    for name, value in rates_to_track(results).items():
+        rows = history.setdefault(name, [])
+        if not rows or rows[-1][1] != value:
+            history[name] = botchart.daily_last(rows + [(today, value)])
+    with open(RATE_HISTORY_FILE, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["date", "name", "rate"])
+        writer.writerows([day.isoformat(), name, rate] for name, rows in history.items() for day, rate in rows)
+    return history
+
+
+def average_series(history):
+    """The commercial banks' average 12-month rate on each day it changed. Only
+    banks recorded from the first day count, so a bank that is added or comes
+    back later does not move the average."""
+    banks = [rows for name, rows in history.items() if name.endswith(", 12-month") and rows]
+    if not banks:
+        return []
+    first = min(rows[0][0] for rows in banks)
+    banks = [rows for rows in banks if rows[0][0] == first]
+    days = sorted({day for rows in banks for day, _ in rows})
+    return [(day, sum([v for d, v in rows if d <= day][-1] for rows in banks) / len(banks)) for day in days]
+
+
+def page_name(name):
+    """A history line's name for the Vietnamese status page:
+    "MB Bank, 12-month counter" -> "MB Bank, 12 tháng tại quầy"."""
+    for end, vi in (((", 12-month" + COUNTER_SUFFIX), ", 12 tháng tại quầy"), (", 12-month", ", 12 tháng online"),
+                    (", policy", ", lãi suất điều hành"), (", deposit", ", lãi suất tiền gửi")):
+        if name.endswith(end):
+            return name[:-len(end)] + vi
+    return name
+
+
+CHART_PAGE_FILE = os.path.join("docs", "chart.json")  # the status page's "Những ngày qua"
+
+
+def save_page_chart(history):
+    """The email's chart for the status page (docs/chart.json), in Vietnamese,
+    on every run with rates, email or not: the average 12-month deposit rate
+    and the rates that changed in the last CHART_DAYS days, biggest change
+    first. Written only when it changes; never stops the run."""
+    try:
+        today = now_vn().date()
+
+        def panel(name, rows):
+            return botchart.panel(name, rows, unit="%", decimals=2, days=CHART_DAYS, today=today, step=True)
+
+        panels = botchart.enough(panel(page_name(name), rows) for name, rows in history.items())
+        moved = sorted((p for p in panels if p["low"] != p["high"]),
+                       key=lambda p: abs(p["last"] - p["first"]), reverse=True)
+        average = panel("Trung bình tiết kiệm 12 tháng", average_series(history))
+        note = "Chỉ vẽ các lãi suất có thay đổi." if moved else (
+            f"Không lãi suất nào trong {len(panels)} lãi suất theo dõi thay đổi trong {CHART_DAYS} ngày qua.")
+        botchart.save_page(CHART_PAGE_FILE, ([average] if average else []) + moved[:CHART_PANELS - 1], note=note)
+    except Exception as e:  # noqa: BLE001
+        print(f"Could not update {CHART_PAGE_FILE}: {e}")
+
+
+def history_chart(history):
+    """The average 12-month deposit rate and every rate that changed in the
+    last CHART_DAYS days, biggest change first. Rates move rarely, so flat
+    lines are named in words instead of drawn. Returns
+    botchart.email_chart()'s {"png", "html", "text"}."""
+    today = now_vn().date()
+
+    def panel(name, rows):
+        return botchart.panel(name, rows, unit="%", decimals=2, days=CHART_DAYS, today=today,
+                              step=True, numbers="en")
+
+    panels = botchart.enough(panel(name, rows) for name, rows in history.items())
+    moved = sorted((p for p in panels if p["low"] != p["high"]),
+                   key=lambda p: abs(p["last"] - p["first"]), reverse=True)
+    if panels and not moved:
+        since = min(p["since"] for p in panels).strftime("%d %b %Y")
+        text = f"None of the {len(panels)} tracked rates has changed since {since}, so there is no chart to draw."
+        return {"png": None, "html": f'<p style="margin:0;font-size:13px;color:#596170;">{text}</p>', "text": [text]}
+    average = panel(AVERAGE_NAME, average_series(history))
+    return botchart.email_chart("ratechart", ([average] if average else []) + moved[:CHART_PANELS - 1], lang="en",
+                                note="Only rates that changed are drawn." if moved else "")
 
 
 def prev_entry(previous_rates, name):
@@ -1456,19 +2111,27 @@ def _terms_signature(terms):
 
 
 def has_changed(results, previous_rates):
+    """True when a rate that the previous run read now reads differently, by
+    the same rule as the email's "was X%" badges. A source missing last time
+    (it failed), or a term only one of the two runs lists, is not a change:
+    otherwise a source that fails one run and works the next would send an
+    email with nothing new in it."""
     if previous_rates is None:
         return True
     for name, r in results.get("central_banks", {}).items():
         prev = prev_entry(previous_rates, name)
-        if r["policy"].get("ok") and normalize_rate(prev.get("policy")) != normalize_rate(r["policy"]["rate"]):
+        if r["policy"].get("ok") and rate_changed(prev.get("policy"), r["policy"]["rate"]):
             return True
-        if r["deposit"].get("ok") and normalize_rate(prev.get("deposit")) != normalize_rate(r["deposit"]["rate"]):
+        if r["deposit"].get("ok") and rate_changed(prev.get("deposit"), r["deposit"]["rate"]):
             return True
     for name, r in results.get("commercial_banks", {}).items():
-        if r.get("ok") and _terms_signature(prev_commercial_terms(previous_rates, name)) != _terms_signature(r["terms"]):
+        prev_terms = prev_commercial_terms(previous_rates, name)
+        if not (r.get("ok") and prev_terms):
+            continue
+        if any(term_row_changed(t, p) for t, p in pair_with_previous(r["terms"], prev_terms)):
             return True
     for name, r in results.get("special_products", {}).items():
-        if r.get("ok") and normalize_rate(prev_special_rate(previous_rates, name)) != normalize_rate(r["rate"]):
+        if r.get("ok") and rate_changed(prev_special_rate(previous_rates, name), r["rate"]):
             return True
     return False
 
@@ -1486,6 +2149,18 @@ def _try_fetch(fetcher, name, label):
         return {"ok": False, "error": str(e)}
 
 
+def _has_rate(value):
+    return bool(re.search(r"\d", value or ""))
+
+
+def drop_empty_terms(terms):
+    """Drops term rows with no rate in either channel. 24hmoney.vn's
+    per-bank table lists a "9 Tháng" row with "-" in both columns for
+    HDBank, TPBank, MB Bank and VPBank, which showed up in the email as
+    an empty row for every one of them."""
+    return [t for t in terms if _has_rate(t.get("counter")) or _has_rate(t.get("online"))]
+
+
 TE_ROUTED_POLICY_BANKS = {"Bank of Japan", "People's Bank of China", "State Bank of Vietnam"}
 
 
@@ -1499,7 +2174,9 @@ def collect_rates():
         else:
             policy = _try_fetch(fetcher, name, "policy rate")
         slug = DEPOSIT_SLUGS.get(name)
-        if slug:
+        if name == "US Federal Reserve":
+            deposit = _try_fetch(fetch_us_deposit_rate, name, "deposit rate")
+        elif slug:
             deposit = cached_te_fetch(
                 te_cache, f"{name}:deposit",
                 lambda slug=slug: fetch_te_deposit_rate(slug), name, "deposit rate",
@@ -1512,7 +2189,13 @@ def collect_rates():
 
     commercial_banks = {}
     for name, fetcher in COMMERCIAL_BANK_FETCHERS:
-        commercial_banks[name] = _try_fetch(fetcher, name, "deposit rate")
+        result = _try_fetch(
+            lambda name=name, fetcher=fetcher: fetch_with_24hmoney_fallback(name, fetcher),
+            name, "deposit rate",
+        )
+        if result.get("ok"):
+            result["terms"] = drop_empty_terms(result.get("terms", []))
+        commercial_banks[name] = result
 
     special_products = {}
     for name, fetcher in SPECIAL_PRODUCT_FETCHERS:
@@ -1534,7 +2217,7 @@ def is_stale_annual(as_of):
     return int(match.group()) < now_vn().year - 1
 
 
-def format_email_body(results, previous_rates):
+def format_email_body(results, previous_rates, chart=None):
     central_banks = results.get("central_banks", {})
     commercial_banks = results.get("commercial_banks", {})
     special_products = results.get("special_products", {})
@@ -1602,6 +2285,9 @@ def format_email_body(results, previous_rates):
         prev_val = prev_special_rate(previous_rates, name)
         lines.append(f"{name:<40} | {cell(r, prev_val)}")
 
+    if chart:
+        lines += ["", f"Changes over the last {CHART_DAYS} days:"] + chart["text"]
+
     lines.append("")
     lines.append("Policy rate sources:")
     for name, url in SOURCES:
@@ -1625,7 +2311,7 @@ def format_email_body(results, previous_rates):
 FONT_STACK = "-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica Neue,Arial,sans-serif"
 
 
-def format_email_html(results, previous_rates):
+def format_email_html(results, previous_rates, chart=None):
     """Email-client-safe HTML version of the summary. Gmail (and most other
     webmail clients) strip <style> blocks and CSS classes, so every style
     here is applied inline on the element itself, and layout uses nested
@@ -1807,6 +2493,14 @@ def format_email_html(results, previous_rates):
         for i, (name, _url) in enumerate(COMMERCIAL_BANK_SOURCES)
     ]
 
+    chart_table = f"""
+      <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0"
+             style="max-width:640px;width:100%;background:{WHITE};border-radius:8px;
+                    overflow:hidden;border:1px solid {BORDER};margin-top:16px;">
+        {section_header("", "Rate Changes", f"Last {CHART_DAYS} days", INDIGO, INDIGO_TINT)}
+        <tr><td style="padding:16px;font-family:{FONT_STACK};">{chart["html"]}</td></tr>
+      </table>""" if chart else ""
+
     special_rows_html = []
     for i, (name, _url) in enumerate(SPECIAL_PRODUCT_SOURCES):
         r = special_products.get(name, {})
@@ -1875,6 +2569,8 @@ def format_email_html(results, previous_rates):
         </tr>
       </table>
 
+      {chart_table}
+
       <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0"
              style="max-width:640px;width:100%;background:{WHITE};border-radius:8px;
                     overflow:hidden;border:1px solid {BORDER};margin-top:16px;">
@@ -1928,39 +2624,79 @@ def format_email_html(results, previous_rates):
 # --- Email ------------------------------------------------------------------
 
 
-def send_email(text_body, html_body):
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Interest Rate Summary - {now_vn().strftime('%Y-%m-%d %H:%M')}"
-    msg["From"] = GMAIL_ADDRESS
-    msg["To"] = INTEREST_RATE_RECIPIENT
-    # Attach plain text first, HTML second - email clients render the last
-    # part that they support, so HTML wins in modern clients while plain
-    # text still works as a fallback everywhere else.
-    msg.attach(MIMEText(text_body, "plain"))
-    msg.attach(MIMEText(html_body, "html"))
-
-    with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
-        server.starttls()
-        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-        server.sendmail(GMAIL_ADDRESS, [INTEREST_RATE_RECIPIENT], msg.as_string())
+def send_email(text_body, html_body, chart_png=None):
+    subject = f"Interest Rate Summary - {now_vn().strftime('%Y-%m-%d %H:%M')}"
+    # Plain text first, HTML second (botkit does this) - email clients render
+    # the last part that they support, so HTML wins in modern clients while
+    # plain text still works as a fallback everywhere else.
+    msg = botkit.build_email(subject, GMAIL_ADDRESS, INTEREST_RATE_RECIPIENT, text_body, html_body,
+                             inline_images=[("ratechart", chart_png, "chart.png")] if chart_png else ())
+    botkit.send_email(msg, GMAIL_ADDRESS, GMAIL_APP_PASSWORD, [INTEREST_RATE_RECIPIENT])
 
 
 # --- Commands -----------------------------------------------------------------
 
 
+def report_status(level, message):
+    """
+    Leave a note for the emailer dashboard: a GitHub Actions annotation
+    titled "bot-status". Use "error" when no rate came back and no email
+    was sent, "warning" when some sources failed.
+    """
+    text = " ".join(str(message).split()).replace("%", "%25")
+    print(f"::{level} title=bot-status::{text}", flush=True)
+
+
+def rate_status(results):
+    """(rates fetched, names of sources that failed). Central-bank deposit
+    rates are left out of the failures: several have no source at all."""
+    ok = 0
+    failed = []
+    for name, r in results.get("central_banks", {}).items():
+        ok += bool(r.get("policy", {}).get("ok")) + bool(r.get("deposit", {}).get("ok"))
+        if not r.get("policy", {}).get("ok"):
+            failed.append(name)
+    for group in ("commercial_banks", "special_products"):
+        for name, r in results.get(group, {}).items():
+            if r.get("ok"):
+                ok += 1
+            else:
+                failed.append(name)
+    return ok, failed
+
+
 def cmd_generate():
+    # A chart left by an earlier run must not go out with this run's email.
+    if os.path.exists(CHART_FILE):
+        os.remove(CHART_FILE)
+
     results = collect_rates()
+    ok_count, failed = rate_status(results)
+    if ok_count == 0:
+        print("No rate fetched from any source - not sending an empty email.")
+        report_status("error", "Không lấy được lãi suất nào, không gửi email.")
+        open(EMAIL_BODY_FILE, "w").close()
+        open(EMAIL_HTML_FILE, "w").close()
+        return
+    if failed:
+        report_status("warning", f"{len(failed)} nguồn lãi suất lỗi: {', '.join(failed)}.")
     previous_rates = load_previous_rates()
+    history = update_rate_history(results)
+    save_page_chart(history)
 
     if SEND_ONLY_ON_CHANGE and not has_changed(results, previous_rates):
         print("No rate changes since last run, skipping email.")
         open(EMAIL_BODY_FILE, "w").close()
         open(EMAIL_HTML_FILE, "w").close()
-        save_rates(results)
+        save_rates(results, previous_rates)
         return
 
-    text_body = format_email_body(results, previous_rates)
-    html_body = format_email_html(results, previous_rates)
+    chart = history_chart(history)
+    if chart["png"]:
+        with open(CHART_FILE, "wb") as f:
+            f.write(chart["png"])
+    text_body = format_email_body(results, previous_rates, chart)
+    html_body = format_email_html(results, previous_rates, chart)
 
     with open(EMAIL_BODY_FILE, "w") as f:
         f.write(text_body)
@@ -1968,7 +2704,7 @@ def cmd_generate():
         f.write(html_body)
 
     print(text_body)
-    save_rates(results)
+    save_rates(results, previous_rates)
 
 
 def cmd_send():
@@ -1989,7 +2725,12 @@ def cmd_send():
         print("GMAIL_ADDRESS / GMAIL_APP_PASSWORD / INTEREST_RATE_RECIPIENT not set, skipping send.")
         return
 
-    send_email(text_body, html_body)
+    chart_png = None
+    if "cid:ratechart" in html_body and os.path.exists(CHART_FILE):
+        with open(CHART_FILE, "rb") as f:
+            chart_png = f.read()
+
+    send_email(text_body, html_body, chart_png)
     print("Email sent.")
 
 

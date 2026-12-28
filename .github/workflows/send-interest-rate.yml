@@ -27,6 +27,10 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Install OCR (reads VPBank's picture-only rate sheet)
+        # Without it the bot uses 24hmoney.vn for VPBank, so don't stop the run.
+        continue-on-error: true
+        run: sudo apt-get update -q && sudo apt-get install -y -q tesseract-ocr poppler-utils
 
       - name: Cache Playwright browser
         uses: actions/cache@v6
@@ -56,12 +60,36 @@ jobs:
           git fetch origin interest-rate-state:interest-rate-state 2>/dev/null || true
           git show interest-rate-state:last_rates.json > last_rates.json.tmp 2>/dev/null && mv last_rates.json.tmp last_rates.json || rm -f last_rates.json.tmp
           git show interest-rate-state:te_cache.json > te_cache.json.tmp 2>/dev/null && mv te_cache.json.tmp te_cache.json || rm -f te_cache.json.tmp
+          git show interest-rate-state:rate_history.csv > rate_history.csv.tmp 2>/dev/null && mv rate_history.csv.tmp rate_history.csv || rm -f rate_history.csv.tmp
 
       - name: Generate email
         env:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
-          SEND_ONLY_ON_CHANGE: "false"
+          # The morning summary email (emailer-dashboard) carries the rates; this bot
+          # only emails when a rate changed since the last run.
+          SEND_ONLY_ON_CHANGE: "true"
         run: python interest_rate_emailer.py generate
+
+      - name: Save the status page chart
+        # docs/chart.json is what docs/index.html draws; the page reads it
+        # straight from main. Committed only when it changed.
+        run: |
+          [ -f docs/chart.json ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          # A worktree on the newest main, so this run's own files stay as they are.
+          wt="$RUNNER_TEMP/page-chart"
+          git fetch -q origin main && git worktree add -q --detach "$wt" FETCH_HEAD
+          for attempt in 1 2 3; do
+            mkdir -p "$wt/docs" && cp docs/chart.json "$wt/docs/chart.json"
+            git -C "$wt" add docs/chart.json
+            git -C "$wt" diff --cached --quiet && exit 0
+            git -C "$wt" commit -q -m "Update status page chart [skip ci]"
+            git -C "$wt" push -q origin HEAD:main && exit 0
+            sleep 5
+            git fetch -q origin main && git -C "$wt" reset -q --hard FETCH_HEAD
+          done
+          exit 1
 
       - name: Warn that the Gmail secrets are missing
         if: env.HAS_GMAIL != 'true'
@@ -84,6 +112,7 @@ jobs:
           git reset
           git add last_rates.json 2>/dev/null || true
           git add te_cache.json 2>/dev/null || true
+          git add rate_history.csv 2>/dev/null || true
           git commit -m "Update rate state" --allow-empty
           git branch -f interest-rate-state interest-rate-state-new
           git push origin interest-rate-state -f

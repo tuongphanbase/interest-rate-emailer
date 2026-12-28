@@ -1,5 +1,7 @@
 # Central Bank Interest Rates -> Email (runs on GitHub Actions, no local computer needed)
 
+Live page: https://tuongphanbase.github.io/interest-rate-emailer/
+
 This repo emails you a daily summary of **both** the policy rate and the
 average commercial bank deposit rate for six major economies,
 automatically, using GitHub's free scheduled-workflow runners. Nothing
@@ -18,7 +20,7 @@ email shows both side by side so that's clear at a glance.
 
 | Central bank | Policy rate | Deposit rate | Source |
 |---|---|---|---|
-| US Federal Reserve | Fed Funds target rate | Avg. commercial deposit rate | FRED API (policy, needs a free key) + TradingEconomics (deposit) |
+| US Federal Reserve | Fed Funds target rate | National 12-month CD rate | FRED public CSV (both, no key needed; FRED API used instead if `FRED_API_KEY` is set). Fed rate falls back to the New York Fed's target range, deposit to TradingEconomics |
 | European Central Bank | Main refinancing rate | Avg. commercial deposit rate | ECB Statistical Data Warehouse API (policy) + TradingEconomics (deposit) |
 | Bank of England | Bank Rate | Avg. commercial deposit rate | BOE public statistics page (policy) + TradingEconomics (deposit) |
 | Bank of Japan | Policy rate | Avg. commercial deposit rate | TradingEconomics (both, scraped) |
@@ -78,6 +80,27 @@ then PDF-parsing) that were fragile and slow. 24hmoney.vn's page is plain
 server-rendered HTML — the numbers are present in the raw HTTP response,
 confirmed directly — with the *same* table format for every bank, so one
 simple `requests.get()` (no browser, no PDF library) now covers all ten.
+
+*Update (Dec 2026):* the script now reads each bank's own site or PDF
+first, and falls back to that bank's 24hmoney.vn page whenever the official
+source fails (the email's "as of" line then says "via 24hmoney.vn"). ACB is
+read from its Vietnamese page, `acb.com.vn/lai-suat-tien-gui`, because the
+English page stopped showing a rate table.
+
+*Update (22 Dec 2026):* MB Bank is read from its "Biểu lãi suất" page (the
+current sheet's first VND table, under 1 billion VND, interest at end of
+term; MB publishes no separate online rate, so that column shows "-").
+TPBank is read from the table on `tpb.vn/cong-cu-tinh-toan/lai-suat`
+(counter = "Tiết kiệm tính lãi cuối kỳ", online = "Tiết kiệm điện tử").
+VPBank's newest personal rate sheet is found on its documents page; the
+current sheet draws its tables as pictures, so the bot reads it with OCR
+(Tesseract, installed by the workflows: `tesseract-ocr` and
+`poppler-utils`), takes the "< 1 tỷ" row of the counter and online tables,
+and only trusts the result when the layout matches and no term is more
+than 1.5 points from 24hmoney.vn; otherwise it uses 24hmoney.vn and says
+why. HDBank's PDF host answers GitHub's runners with "Blocked by HDBank
+Security", so HDBank comes from 24hmoney.vn; the bot doesn't try to get
+round the block.
 
 Each bank's page has two tables: "tại Quầy" (at the counter — the
 standard, walk-in rate) and "Trực tuyến" (online, usually noticeably
@@ -172,7 +195,8 @@ rate, not a cached one.
    - `requirements.txt`
    - `.github/workflows/send-interest-rate.yml`
 
-4. **Get a free FRED API key** (needed for the Fed rate):
+4. **(Optional) Get a free FRED API key.** Not needed: without it the bot reads
+   FRED's public CSV download. A key only switches it to the FRED API:
    - https://fred.stlouisfed.org/docs/api/api_key.html
 
 5. **Create a Gmail App Password** (your normal Gmail password won't work):
@@ -182,11 +206,11 @@ rate, not a cached one.
 
 6. **Add your secrets to the repo** (this keeps your email/password/key out of the code):
    - In your repo: Settings -> Secrets and variables -> Actions -> "New repository secret"
-   - Add four secrets:
+   - Add three secrets (plus an optional fourth):
      - `GMAIL_ADDRESS` = your Gmail address
      - `GMAIL_APP_PASSWORD` = the 16-character app password from step 5
      - `INTEREST_RATE_RECIPIENT` = the email address that should receive the summary
-     - `FRED_API_KEY` = the key from step 4
+     - `FRED_API_KEY` = the key from step 4 (optional)
 
 7. **Test it manually**
    - Go to the "Actions" tab in your repo
@@ -224,6 +248,16 @@ snapshot — stored in `last_rates.json` on a dedicated
 `interest-rate-state` branch the workflow creates/updates automatically —
 and skips the email if nothing changed.
 
+## Rate history and chart
+
+Every run also adds the rates that changed to `rate_history.csv` (`date,name,rate`,
+on the same `interest-rate-state` branch): each central bank's policy and deposit
+rate and each commercial bank's 12-month rate. The email's "Rate Changes" section
+draws the average 12-month rate and every rate that moved in the last 180 days, or
+says that none has. The bot kept no history before this, so the section fills up
+from the first run that has it. The chart is an inline PNG from `botchart.py`
+(shared with the other bots, original in `emailer-dashboard`): Gmail removes SVG.
+
 ## Notes
 
 - GitHub Actions free tier includes 2,000 minutes/month for private repos —
@@ -240,7 +274,7 @@ If you'd rather run this on your own machine instead of GitHub Actions:
 
 ```
 pip install -r requirements.txt
-export FRED_API_KEY="your_fred_key"
+export FRED_API_KEY="your_fred_key"   # optional
 export GMAIL_ADDRESS="you@gmail.com"
 export GMAIL_APP_PASSWORD="xxxx xxxx xxxx xxxx"
 export INTEREST_RATE_RECIPIENT="you@gmail.com"
@@ -253,3 +287,7 @@ Schedule it yourself with cron (`crontab -e`):
 ```
 0 8 * * * cd /path/to/interest-rate-emailer && /usr/bin/python3 interest_rate_emailer.py generate && /usr/bin/python3 interest_rate_emailer.py send >> interest_rate_emailer.log 2>&1
 ```
+
+## Saved source pages
+
+`tests/fixtures/sources/` holds saved copies of the real pages the bot reads, and `tests/test_source_samples.py` checks the bot still reads them, offline, on every push. The **Check sources** workflow fetches fresh copies every day (no email, no secrets) and turns red when a site changes its layout, before the bot sends a wrong or empty email. Run it by hand with **save** ticked to replace the saved copies; `python tools/capture_sources.py` does the same locally.

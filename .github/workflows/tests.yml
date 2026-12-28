@@ -23,5 +23,7 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Install OCR (reads VPBank's picture-only rate sheet)
+        run: sudo apt-get update -q && sudo apt-get install -y -q tesseract-ocr poppler-utils
       - name: Run the tests
         run: python -m unittest discover tests
